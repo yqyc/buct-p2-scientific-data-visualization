@@ -1,0 +1,27 @@
+{
+  "spec_version": "scientific-figure-spec/v1",
+  "case_id": "illustrative-minimal-not-official",
+  "sources": {
+    "synthetic_measurements": {
+      "type": "csv",
+      "path": "data.csv",
+      "has_header": true,
+      "delimiter": ",",
+      "encoding": "utf-8",
+      "missing_values": ["", "NA"]
+    }
+  },
+  "figures": [
+    {
+      "figure_id": "response-by-predictor",
+      "kind": "scatter",
+      "source": "synthetic_measurements",
+      "title": "Illustrative synthetic response by predictor",
+      "x": {"column": "predictor_mm", "label": "Predictor", "unit": "mm", "scale": "linear"},
+      "y": {"column": "response_mg", "label": "Response", "unit": "mg", "scale": "linear"},
+      "group": {"column": "batch", "label": "Batch"},
+      "caption": "Six invented observations demonstrate the interface only; they are not scientific findings.",
+      "export": {"formats": ["png", "svg", "pdf"], "width_in": 4.5, "height_in": 3.2, "dpi": 300, "min_font_pt": 7}
+    }
+  ]
+}

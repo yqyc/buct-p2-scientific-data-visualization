@@ -1,0 +1,26 @@
+{
+  "case_id": "illustrative-minimal-not-official",
+  "output_contract": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["case_id", "status", "deliverables", "sources", "uncertainty", "change_records"],
+    "properties": {
+      "case_id": {"type": "string", "const": "illustrative-minimal-not-official"},
+      "status": {"type": "string", "enum": ["success", "partial", "failed"]},
+      "deliverables": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+      "sources": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+      "uncertainty": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+      "change_records": {"type": "array", "minItems": 1, "items": {"type": "object"}}
+    },
+    "required_files": [
+      "result.json",
+      "figures/response-by-predictor.png",
+      "figures/response-by-predictor.svg",
+      "figures/response-by-predictor.pdf",
+      "captions/response-by-predictor.md",
+      "code/reproduce.py",
+      "evidence/provenance.json",
+      "validation.json"
+    ]
+  }
+}

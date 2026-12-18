@@ -1,0 +1,7 @@
+sample_id,predictor_mm,response_mg,batch
+1,1.0,2.1,A
+2,2.0,3.0,A
+3,3.0,4.2,A
+4,1.2,1.8,B
+5,2.2,3.4,B
+6,3.2,4.0,B
