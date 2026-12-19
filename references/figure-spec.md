@@ -34,6 +34,21 @@ The renderer executes an explicit `figure_spec.json`; it does not infer a scient
 }
 ```
 
+## Read-only profile and plan
+
+Before defining figures, a specification may contain only `spec_version`, `case_id` and `sources`. Run `python <skill-dir>/scripts/scientific_viz.py profile --case <case.json> --spec <figure_spec.json>` to print a deterministic JSON source profile. It reuses the real CSV/SQLite loaders and exposes source IDs, case-relative paths, SHA256, row/column counts, column missing/non-finite/distinct counts and numeric ranges. It does not infer scientific semantics, choose a chart, create an output directory or write `result.json`.
+
+With complete `figures`, run `python <skill-dir>/scripts/scientific_viz.py plan --case <case.json> --spec <figure_spec.json>`. The command executes the same source preparation, figure calculations, contract normalization and deliverable selector as render, without creating files. Its stdout includes:
+
+- `render_ready` and `completion_blockers`;
+- each figure's ID, kind, source, filters, effective mapping and export defaults;
+- `render_generated`, `audit_generated`, `agent_required`, `predicted_deliverables` and `required_not_enumerated`;
+- `missing_result_values`, `result_value_errors` and checks deferred to render/audit/visual review.
+
+`agent_required` lists original `required_files` that neither render nor audit can create; these require genuine case-specific content, not placeholders. Unknown required result values and additional required files are completion blockers but do not prevent an honest provisional render. `plan` does not execute real exports, hash them, validate the fully generated result, inspect fonts visually or establish scientific validity. Save redirected profile/plan JSON only under the work directory, outside the future output.
+
+Referenced source columns are checked before chart parsing. A nonexistent x/y/group/category/value/filter/heatmap variable raises `MISSING_FIELD` with its figure, role and column; this is distinct from a real missing observation and does not change authorized exclusion rules.
+
 ## Sources
 
 - `sources` is an object mapping stable source IDs to adapters.
@@ -53,15 +68,18 @@ Every figure requires `figure_id`, `kind`, `source`, `title`, `caption` and `exp
 - `width_in`, `height_in`: final physical dimensions;
 - `dpi`: at least 300 for PNG;
 - `min_font_pt`: minimum intended font size, at least 7 by default;
+- optional `placement_width_in`: the actual downstream display width. It defaults to `width_in`; the evidence records `placement_scale = placement_width_in / width_in` and `effective_min_font_pt = min_font_pt × placement_scale`. Explicitly declaring a placement with effective font below 7 pt raises `PLACEMENT_FONT_TOO_SMALL`. This arithmetic gate does not replace re-layout and visual inspection at the target width; do not label a wide figure as single-column-ready merely by increasing font sizes;
 - optional `font_families`: a nonempty ordered fallback list of real Matplotlib font family names (default `["DejaVu Sans"]`). For example, `["DejaVu Sans", "Noto Sans SC"]` retains DejaVu for Latin and uses installed CJK coverage when available. Matplotlib missing-glyph warnings are blocking render/audit errors; declaring a font name is not itself proof of coverage.
 
-The renderer uses an explicit non-interactive Matplotlib backend, fixed dimensions, constrained layout, a white background, editable SVG text with a fixed `svg.hashsalt`, and TrueType PDF fonts requested. Do not use tight bounding boxes when exact final dimensions matter. The audit reopens actual files and checks pixel size, PNG resolution metadata/nonblank content, SVG XML/editable text/physical size, and PDF page/MediaBox/xref/trailer/startxref/EOF structure. It also calls the real `render_figure` again in a temporary directory and compares every requested PNG/SVG/PDF byte-for-byte. PDF checks establish reproducible rendering and structure only; they do **not** certify complete font embedding, substitution, Unicode coverage, scientific correctness or journal acceptance.
+The renderer uses an explicit non-interactive Matplotlib backend, fixed dimensions, constrained layout, a white background, editable SVG text with a fixed `svg.hashsalt`, and TrueType PDF fonts requested. Do not use tight bounding boxes when exact final dimensions matter. The audit reopens actual files and checks pixel size, PNG resolution metadata/nonblank content, SVG XML/editable text/physical size, and PDF page/MediaBox/xref/trailer/startxref/EOF structure. For the certified current-Matplotlib Type42 classic indirect-object output, it also resolves the Type0/CIDFontType2/FontDescriptor/FontFile2 resource chain and ToUnicode reference and records the actual BaseFont; damaged or dangling font resources fail with `PDF_FONT_RESOURCE`. It also calls the real `render_figure` again in a temporary directory and compares every requested PNG/SVG/PDF byte-for-byte. These checks do not parse every possible PDF object-stream dialect, decode every font program, prove correct substitution or Unicode coverage, replace representative-page visual inspection, or certify scientific correctness and journal acceptance.
 
 ## Chart-specific mappings
 
 ### `scatter`
 
 Requires quantitative `x` and `y`. Optional `group={column,label}` creates a stable color and marker mapping. Every point writes its source row ID, raw x/y and plotted x/y to the ledger. Use marker shape as redundant encoding; color alone is insufficient. Log scales require `scale="log"` and strictly positive values unless authorized exclusions are explicit.
+
+Scatter defaults to `alpha=0.60`, fixed marker area and no edge-based hiding of density. It never jitters, samples, deduplicates or changes coordinates. Structured statistics, plot data and the ledger record `unique_xy_count`, `coincident_extra_rows`, `coincident_rows_involved`, `max_coincident_n`, corresponding within-group counts, and cross-group shared-site/row/pair counts. Captions disclose the exact counts and limitation. `tables/statistics.json` writes scatter/line `groups` as ordered records with `category` and integer `n`, rather than an ambiguous name-to-count mapping. Every scatter displays total n; when exact coincidence exists, the subtitle also reports unique x–y sites and maximum rows per site. Grouped scatter/line legends are placed by measuring actual marker/line collisions for four corner candidates in display coordinates, then minimizing collision count, area and a fixed corner order; zero collision is not guaranteed for every possible dense dataset. Before export, actual visible text extents are checked against fixed figure bounds. A deterministic constrained-layout rectangle iteration may correct clipping without changing canvas dimensions; unrecoverable overflow raises `LAYOUT_CLIPPED` instead of exporting a clipped figure. Alpha can reveal density layering but cannot make coincident observations individually visible.
 
 ### `line`
 
@@ -106,15 +124,15 @@ This fragment requires a real declared `measurements` source containing `arm` an
 
 ### `histogram`
 
-Requires `value={column,label,unit}` and `bins` (a positive integer or an explicit ordered list of edges). Optional `group` is deliberately not used for overlapping bars; create separate figures or panels when group distributions are required. The ledger stores every bin edge, count and contributing source row IDs. Density is off unless `density=true` is explicitly requested; the caption must state the choice.
+Requires `value={column,label,unit}` and `bins` (a positive integer or an explicit ordered list of edges). Optional `group` is deliberately not used for overlapping bars; create separate figures or panels when group distributions are required. The ledger stores every bin edge, count and contributing source row IDs. Density is off unless `density=true` is explicitly requested; the caption must state the choice. A generated subtitle reports verified total n, bin count, equal- or variable-width edges, and counts versus density.
 
 ### `boxplot`
 
-Requires `value={column,label,unit}` and optional `group={column,label}`. The ledger stores n, quartiles, median, whisker limits and outlier row IDs using the declared percentile method. At least one valid observation and one drawable box/visual element are mandatory; authorized exclusion of every value is a `NO_DATA` failure, not a successful empty chart. A boxplot summarizes a distribution; it must not be described as an error bar or confidence interval.
+Requires `value={column,label,unit}` and optional `group={column,label}`. The ledger stores n, quartiles, median, whisker limits and outlier row IDs using the declared percentile method. At least one valid observation and one drawable box/visual element are mandatory; authorized exclusion of every value is a `NO_DATA` failure, not a successful empty chart. A generated subtitle states the 1.5×IQR observed-extrema whisker rule and exact group n; the full definition remains in the caption. A boxplot summarizes a distribution; it must not be described as an error bar or confidence interval.
 
 ### `heatmap`
 
-Requires `variables`: a list of at least two numeric column names, plus `label` and optional `unit` metadata. It computes Pearson correlations with pairwise-complete observations and records the exact n for every cell. Each pair is divided by its max-absolute value before centering and dot products, avoiding overflow at scales such as `1e308`; all intermediates must remain finite, and only an overshoot within the documented floating-point rounding tolerance may be clamped to [-1, 1]. Set `show_n=true` to print n beside r. The color scale is fixed to [-1, 1] and the caption states pairwise completeness. Constant columns or fewer than two paired rows fail explicitly.
+Requires `variables`: a list of at least two numeric column names, plus `label` and optional `unit` metadata. It computes Pearson correlations with pairwise-complete observations and records the exact n for every cell. Each pair is divided by its max-absolute value before centering and dot products, avoiding overflow at scales such as `1e308`; all intermediates must remain finite, and only an overshoot within the documented floating-point rounding tolerance may be clamped to [-1, 1]. Set `show_n=true` to print n beside r. The color scale is fixed to [-1, 1], a generated subtitle defines Pearson r and pairwise-complete n, and the caption states pairwise completeness and any axis abbreviation key. For every cell, the renderer computes sRGB relative luminance from the actual coolwarm background, evaluates black and white annotation contrast, selects the higher-contrast color, and records both candidates and the chosen ratio in structured evidence. This check does not replace final-size visual inspection or certify every color-vision condition. Constant columns or fewer than two paired rows fail explicitly.
 
 ### Physical category budget for scatter/line/bar/boxplot
 
@@ -128,7 +146,7 @@ The renderer writes:
 - `captions/<figure_id>.md` from verified structured values plus the supplied interpretation;
 - `tables/plot-data.json` and `tables/statistics.json`;
 - `evidence/provenance.json`, `evidence/environment.json`, `evidence/visual-ledger.json`, `evidence/run.log` and `evidence/accessibility.json`;
-- `code/scientific_viz.py` and `code/reproduce.py`, both byte-exact copies of the renderer actually executing, plus `code/figure_spec.json`, a byte-exact copy of the current input specification rather than a normalized/reserialized substitute. `reproduce.py` is the unified rerun entrypoint and accepts exactly the same `render`/`audit` CLI; it is **not** permission for an Agent to substitute a separately written or visually different plotting implementation;
+- `code/scientific_viz.py` and `code/reproduce.py`, both byte-exact copies of the renderer actually executing, plus `code/figure_spec.json`, a byte-exact copy of the current input specification rather than a normalized/reserialized substitute. `reproduce.py` is the unified rerun entrypoint and accepts exactly the same `profile`/`plan`/`render`/`audit` CLI; it is **not** permission for an Agent to substitute a separately written or visually different plotting implementation;
 - `snapshots/<source_id>/<case-relative-path>` for **every** declared source, including a source not selected by a figure. Source IDs must be safe single path components, every destination remains below `output/snapshots`, and colliding/case-aliased destinations are blocking errors;
 - `evidence/reproduction.json`, recording the original case/specification SHA256 values, byte-identical renderer/reproduce code paths and hashes, specification path, every source's case-relative path plus snapshot path/SHA256, relative-path render/audit argument arrays through `code/reproduce.py`, and the Python/NumPy/Matplotlib/Pillow/font prerequisites;
 - `evidence/output-contract.json`, the normalized JSON copy of the inline or external contract;
@@ -165,9 +183,11 @@ Byte-for-byte rerender comparisons still require the **recorded Python, NumPy, M
 Run:
 
 ```bash
-python scripts/scientific_viz.py audit --case case.json --spec figure_spec.json --output output
+python <skill-dir>/scripts/scientific_viz.py audit --case <actual-case.json> --spec <work-directory>/figure_spec.json --output <candidate-output>
 ```
 
 The audit reloads the source, recomputes plot data/statistics/ledger/captions (including bar `show_n`, subtitles, n-label anchors and axis limits), exactly regenerates environment/accessibility/run-log evidence, and compares both `code/scientific_viz.py` and `code/reproduce.py` with the running renderer and each other, `code/figure_spec.json` with the current input specification, and every source snapshot with its actual current source **byte-for-byte**. It also regenerates the reproduction record, verifies renderer/reproduce identity and the complete evidence-manifest hash chain, checks result references and required files, performs real temporary rerenders/content comparisons, and validates the result contract before writing deterministic `validation.json`. If `required_files` lists `validation.json`, that one audit-generated file is deliberately satisfied by the final write rather than required to pre-exist; the first successful audit therefore succeeds and an identical repeat audit remains byte-identical. An audit failure also writes its real failure report. Every other required file must already exist. Success selects a contract-supported terminal value (`success` for a `success/partial/failed` enum, or `complete` for a `complete/partial` enum). Failure selects `failed` when supported, otherwise `partial`; it never leaves a success claim. Both `status` and `run_status` are transitioned only when present. A pre-existing different audit report is not overwritten. A nonzero exit is a blocking failure until fixed or honestly delivered with the contract-supported failure/partial state.
+
+For an audit failure caused only by a missing additional required file or an editable contract-permitted content field, move the failed `validation.json` into an audit-history directory outside the output, add the genuine content, and rerun audit in the same output. Preserve the historical failure and do not enumerate it as a final deliverable. If case, spec, source or renderer changed, preserve the entire old candidate and render into a new empty directory because its hash-bound evidence is no longer valid. A different existing audit report is never overwritten or deleted to bypass this rule.
 
 The report distinguishes `checked`, `failed` and `not_checked`. Rendering and palette heuristics do not prove causal claims, experimental validity, full accessibility or compliance with an unspecified journal.

@@ -31,6 +31,9 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.dates as mdates
+from matplotlib import markers as mmarkers
+from matplotlib import text as mtext
+from matplotlib import transforms as mtransforms
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
@@ -54,6 +57,8 @@ PALETTE = (
     "#000000",  # black
 )
 MARKERS = ("o", "s", "^", "D", "v", "P", "X", "<")
+SCATTER_ALPHA = 0.60
+HEATMAP_CMAP_NAME = "coolwarm"
 LINESTYLES = ("-", "--", "-.", ":", (0, (5, 2)), (0, (3, 1, 1, 1)), (0, (1, 1)), (0, (7, 2, 1, 2)))
 FORMATS = {"png", "svg", "pdf"}
 KINDS = {"scatter", "line", "bar", "histogram", "boxplot", "heatmap"}
@@ -535,6 +540,21 @@ def _export_spec(figure: dict[str, Any], figure_id: str) -> dict[str, Any]:
     if "png" in formats and dpi < 300:
         raise VizError("DPI_TOO_LOW", f"Figure {figure_id} requests PNG below 300 dpi")
     min_font = _finite_number(export.get("min_font_pt", 7), f"{figure_id}.min_font_pt", 7)
+    placement_width = _finite_number(
+        export.get("placement_width_in", width),
+        f"{figure_id}.placement_width_in",
+        0,
+        True,
+    )
+    placement_scale = placement_width / width
+    effective_min_font = min_font * placement_scale
+    if "placement_width_in" in export and effective_min_font < 7:
+        raise VizError(
+            "PLACEMENT_FONT_TOO_SMALL",
+            f"Figure {figure_id} declares placement_width_in={placement_width:g} in; "
+            f"min_font_pt={min_font:g} at width_in={width:g} gives "
+            f"effective_min_font_pt={effective_min_font:.6g}, below the 7 pt placement minimum",
+        )
     font_families = export.get("font_families", ["DejaVu Sans"])
     if (
         not isinstance(font_families, list)
@@ -548,6 +568,9 @@ def _export_spec(figure: dict[str, Any], figure_id: str) -> dict[str, Any]:
         "height_in": height,
         "dpi": dpi,
         "min_font_pt": min_font,
+        "placement_width_in": placement_width,
+        "placement_scale": placement_scale,
+        "effective_min_font_pt": effective_min_font,
         "font_families": [item.strip() for item in font_families],
     }
 
@@ -954,14 +977,158 @@ def _bar_visual_layout(
     }
 
 
+def _scatter_coincidence(points: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count exact plotted-coordinate repeats without changing any observation."""
+    sites: dict[tuple[float, float], list[dict[str, Any]]] = {}
+    group_sites: dict[tuple[str, float, float], int] = {}
+    for point in points:
+        x = float(point["plotted_x"])
+        y = float(point["plotted_y"])
+        group = point["group"] or "__all__"
+        sites.setdefault((x, y), []).append(point)
+        key = (group, x, y)
+        group_sites[key] = group_sites.get(key, 0) + 1
+
+    repeated = [members for members in sites.values() if len(members) > 1]
+    repeated_group_counts = [count for count in group_sites.values() if count > 1]
+    cross_group_sites = []
+    cross_group_pair_sites = 0
+    cross_group_point_pairs = 0
+    cross_group_extra_rows = 0
+    for members in sites.values():
+        group_counts: dict[str, int] = {}
+        for point in members:
+            group = point["group"] or "__all__"
+            group_counts[group] = group_counts.get(group, 0) + 1
+        if len(group_counts) < 2:
+            continue
+        cross_group_sites.append(members)
+        cross_group_extra_rows += len(group_counts) - 1
+        cross_group_pair_sites += math.comb(len(group_counts), 2)
+        counts = list(group_counts.values())
+        cross_group_point_pairs += (len(members) ** 2 - sum(count * count for count in counts)) // 2
+
+    return {
+        "unique_xy_count": len(sites),
+        "coincident_xy_count": len(repeated),
+        "coincident_extra_rows": len(points) - len(sites),
+        "coincident_rows_involved": sum(len(members) for members in repeated),
+        "max_coincident_n": max((len(members) for members in sites.values()), default=0),
+        "within_group_unique_xy_count": len(group_sites),
+        "within_group_coincident_extra_rows": len(points) - len(group_sites),
+        "within_group_coincident_rows_involved": sum(repeated_group_counts),
+        "within_group_max_coincident_n": max(group_sites.values(), default=0),
+        "cross_group_coincident_xy_count": len(cross_group_sites),
+        "cross_group_coincident_rows_involved": sum(len(members) for members in cross_group_sites),
+        "cross_group_coincident_extra_rows": cross_group_extra_rows,
+        "cross_group_coincident_group_pair_sites": cross_group_pair_sites,
+        "cross_group_coincident_point_pairs": cross_group_point_pairs,
+    }
+
+
+def _scatter_subtitle(statistics: dict[str, Any]) -> str:
+    """Put the plotted row count in every standalone scatter figure.
+
+    Exact-coordinate detail remains useful when repeats exist, but a lack of
+    repeats is not a reason to omit n from the PNG/SVG/PDF itself.
+    """
+    subtitle = f"n={statistics['point_count']}"
+    if statistics["coincident_extra_rows"]:
+        subtitle += (
+            f"; {statistics['unique_xy_count']} unique x–y; "
+            f"max {statistics['max_coincident_n']} rows/site"
+        )
+    return subtitle
+
+
+def _srgb_relative_luminance(rgb: Iterable[float]) -> float:
+    channels = [float(item) for item in rgb]
+    if len(channels) != 3 or any(not math.isfinite(item) or not 0 <= item <= 1 for item in channels):
+        raise VizError("NUMERIC_INVALID", "Heatmap background must contain three finite sRGB channels in [0, 1]")
+    linear = [item / 12.92 if item <= 0.04045 else ((item + 0.055) / 1.055) ** 2.4 for item in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def _heatmap_annotation_style(r: float) -> dict[str, Any]:
+    """Use the actual rendered coolwarm sRGB cell color to select black/white text."""
+    value = float(r)
+    if not math.isfinite(value) or not -1 <= value <= 1:
+        raise VizError("NUMERIC_INVALID", "Heatmap annotation color requires a finite Pearson r in [-1, 1]")
+    color_scale_position = (value + 1.0) / 2.0
+    rgba = matplotlib.colormaps[HEATMAP_CMAP_NAME](color_scale_position)
+    background_srgb = [float(item) for item in rgba[:3]]
+    luminance = _srgb_relative_luminance(background_srgb)
+    black_contrast = (luminance + 0.05) / 0.05
+    white_contrast = 1.05 / (luminance + 0.05)
+    use_black = black_contrast >= white_contrast
+    return {
+        "color_scale_position": color_scale_position,
+        "background_srgb": background_srgb,
+        "background_hex": "#" + "".join(f"{round(item * 255):02X}" for item in background_srgb),
+        "background_relative_luminance": luminance,
+        "black_contrast_ratio": black_contrast,
+        "white_contrast_ratio": white_contrast,
+        "text_color": "#000000" if use_black else "#FFFFFF",
+        "contrast_ratio": black_contrast if use_black else white_contrast,
+    }
+
+
+def _require_source_columns(
+    table: Table, columns: Iterable[tuple[str, str]], figure_id: str
+) -> None:
+    """Distinguish misspelled references from genuinely missing row values."""
+    for role, column in columns:
+        if column not in table.columns:
+            raise VizError(
+                "MISSING_FIELD",
+                f"Figure {figure_id} role {role} references missing source column {column!r}",
+            )
+
+
+def _source_column_references(
+    figure: dict[str, Any], prepared: dict[str, Any]
+) -> list[tuple[str, str]]:
+    """Collect every data-column role before filtering or parsing any rows."""
+    figure_id = prepared["figure_id"]
+    kind = prepared["kind"]
+    references = [
+        (f"filters[{index}]", filt["column"])
+        for index, filt in enumerate(prepared["filters"])
+    ]
+
+    def mapping_column(key: str) -> str:
+        label = f"figures.{figure_id}.{key}"
+        return _column(_required(figure, key, f"figures.{figure_id}"), label)
+
+    if kind in {"scatter", "line"}:
+        references.extend((("x", mapping_column("x")), ("y", mapping_column("y"))))
+        if figure.get("group") is not None:
+            references.append(("group", mapping_column("group")))
+    elif kind == "bar":
+        references.extend((("category", mapping_column("category")), ("value", mapping_column("value"))))
+    elif kind in {"histogram", "boxplot"}:
+        references.append(("value", mapping_column("value")))
+        if kind == "boxplot" and figure.get("group") is not None:
+            references.append(("group", mapping_column("group")))
+    else:
+        variables_spec = _required(figure, "variables", f"figures.{figure_id}")
+        if not isinstance(variables_spec, list) or len(variables_spec) < 2:
+            raise VizError("VARIABLES_INVALID", f"Heatmap {figure_id} requires at least two variables")
+        for index, item in enumerate(variables_spec):
+            if isinstance(item, str):
+                column = item
+            else:
+                column = _column(item, f"figures.{figure_id}.variables[{index}]")
+            references.append((f"variables[{index}]", column))
+    return references
+
+
 def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str, Any]:
     prepared = _base_prepared(figure, index, table)
     figure_id = prepared["figure_id"]
     kind = prepared["kind"]
     allow_exclude = prepared["allow_exclude_invalid"]
-    for filt in prepared["filters"]:
-        if filt["column"] not in table.columns:
-            raise VizError("MISSING_FIELD", f"Figure {figure_id} filter references missing source column {filt['column']!r}")
+    _require_source_columns(table, _source_column_references(figure, prepared), figure_id)
     filtered, filter_exclusions = _apply_filters(table.rows, prepared["filters"])
     if not filtered:
         raise VizError("NO_DATA", f"Figure {figure_id} has no rows after explicit filters")
@@ -1069,6 +1236,27 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
                 "style": _encoding_json({name: styles[name]})[name],
             }
             points.append(point)
+        point_statistics: dict[str, Any] = {
+            "point_count": len(points),
+            "groups": [
+                {
+                    "category": "All" if name == "__all__" else name,
+                    "n": sum(1 for point in points if (point["group"] or "__all__") == name),
+                }
+                for name in names
+            ],
+        }
+        scatter_plot: dict[str, Any] = {}
+        if kind == "scatter":
+            coincidence = _scatter_coincidence(points)
+            point_statistics.update(coincidence)
+            point_statistics["alpha"] = SCATTER_ALPHA
+            point_statistics["subtitle"] = _scatter_subtitle(point_statistics)
+            scatter_plot = {
+                "alpha": SCATTER_ALPHA,
+                "coincidence": coincidence,
+                "subtitle": point_statistics["subtitle"],
+            }
         prepared.update(
             {
                 "x": x,
@@ -1079,11 +1267,8 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
                 "categories": categories,
                 "styles": styles,
                 "excluded_invalid": category_exclusions + invalid_exclusions,
-                "plot_data": {"points": points, "x_type": x_type, "categories": categories, "sort_x": sort_x},
-                "statistics": {
-                    "point_count": len(points),
-                    "groups": {name: sum(1 for point in points if (point["group"] or "__all__") == name) for name in names},
-                },
+                "plot_data": {"points": points, "x_type": x_type, "categories": categories, "sort_x": sort_x, **scatter_plot},
+                "statistics": point_statistics,
                 "ledger_elements": points,
             }
         )
@@ -1259,14 +1444,35 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
             )
         if sum(item["count"] for item in bins) != n_total:
             raise VizError("INTERNAL_STAT", f"Histogram {figure_id} bin membership does not sum to n")
+        equal_width_bins = all(
+            math.isclose(float(item), float(widths[0]), rel_tol=1e-12, abs_tol=0.0)
+            for item in widths
+        )
+        histogram_statistics: dict[str, Any] = {
+            "n": n_total,
+            "density": density,
+            "bin_count": len(bins),
+            "equal_width_bins": equal_width_bins,
+            "bins": bins,
+        }
+        histogram_statistics["subtitle"] = (
+            f"n={histogram_statistics['n']}; {histogram_statistics['bin_count']} "
+            f"{'equal-width ' if histogram_statistics['equal_width_bins'] else ''}bins; "
+            f"{'density' if histogram_statistics['density'] else 'counts'}"
+        )
         prepared.update(
             {
                 "value": value,
                 "density": density,
                 "styles": {},
                 "excluded_invalid": invalid_exclusions,
-                "plot_data": {"bins": bins, "density": density},
-                "statistics": {"n": n_total, "density": density, "bin_count": len(bins), "bins": bins},
+                "plot_data": {
+                    "bins": bins,
+                    "density": density,
+                    "equal_width_bins": equal_width_bins,
+                    "subtitle": histogram_statistics["subtitle"],
+                },
+                "statistics": histogram_statistics,
                 "ledger_elements": bins,
             }
         )
@@ -1348,6 +1554,15 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
                 )
         if not boxes or not elements:
             raise VizError("NO_DATA", f"Boxplot {figure_id} produced no drawable box or outlier elements")
+        boxplot_statistics: dict[str, Any] = {
+            "percentile_method": method,
+            "whisker_iqr_multiplier": whisker,
+            "groups": boxes,
+        }
+        boxplot_statistics["subtitle"] = (
+            f"Whiskers: {boxplot_statistics['whisker_iqr_multiplier']:g}×IQR observed extrema; n: "
+            + ", ".join(f"{box['group'] or 'all'}={box['n']}" for box in boxplot_statistics["groups"])
+        )
         prepared.update(
             {
                 "value": value,
@@ -1356,8 +1571,8 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
                 "whisker_iqr_multiplier": whisker,
                 "styles": styles,
                 "excluded_invalid": category_exclusions + invalid_exclusions,
-                "plot_data": {"boxes": boxes},
-                "statistics": {"percentile_method": method, "whisker_iqr_multiplier": whisker, "groups": boxes},
+                "plot_data": {"boxes": boxes, "subtitle": boxplot_statistics["subtitle"]},
+                "statistics": boxplot_statistics,
                 "ledger_elements": elements,
             }
         )
@@ -1468,16 +1683,34 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
                     "pairwise_excluded_row_ids": [row.row_id for row in valid if row not in pair_rows],
                     "color_scale_min": -1.0,
                     "color_scale_max": 1.0,
+                    **_heatmap_annotation_style(r),
                 }
             )
+    heatmap_statistics: dict[str, Any] = {
+        "method": "Pearson product-moment correlation",
+        "pairwise_complete": True,
+        "cmap": HEATMAP_CMAP_NAME,
+        "annotation_contrast_method": "sRGB relative luminance; select the larger of black/white contrast for each actual coolwarm cell",
+        "min_contrast_ratio": min(cell["contrast_ratio"] for cell in cells),
+        "cells": cells,
+    }
+    heatmap_statistics["subtitle"] = "r=Pearson correlation" + ("; n=pairwise-complete rows" if show_n else "")
     prepared.update(
         {
             "variables": variables,
             "show_n": show_n,
             "styles": {},
             "excluded_invalid": invalid_exclusions,
-            "plot_data": {"variables": variables, "cells": cells, "matrix": matrix.tolist(), "show_n": show_n},
-            "statistics": {"method": "Pearson product-moment correlation", "pairwise_complete": True, "cells": cells},
+            "plot_data": {
+                "variables": variables,
+                "cells": cells,
+                "matrix": matrix.tolist(),
+                "show_n": show_n,
+                "cmap": HEATMAP_CMAP_NAME,
+                "min_contrast_ratio": heatmap_statistics["min_contrast_ratio"],
+                "subtitle": heatmap_statistics["subtitle"],
+            },
+            "statistics": heatmap_statistics,
             "ledger_elements": cells,
         }
     )
@@ -1532,6 +1765,24 @@ def caption_for(prepared: dict[str, Any]) -> str:
     if kind in {"scatter", "line"}:
         lines.append(f"- **Axes:** x = {_axis_label(prepared['x'])} ({prepared['x']['scale']}); y = {_axis_label(prepared['y'])} ({prepared['y']['scale']}).")
         lines.append(f"- **Observations:** {prepared['statistics']['point_count']} plotted vertices; every vertex is listed with its source row ID in `evidence/visual-ledger.json`.")
+        if kind == "scatter":
+            stats = prepared["statistics"]
+            lines.append(
+                f"- **Exact coordinate coincidence:** {stats['point_count']} rows occupy {stats['unique_xy_count']} unique `(x,y)` coordinates; "
+                f"{stats['coincident_extra_rows']} coincident extra rows involve {stats['coincident_rows_involved']} rows at "
+                f"{stats['coincident_xy_count']} repeated site(s), with at most {stats['max_coincident_n']} rows at one site. "
+                "Transparency can reveal density but cannot make every exactly coincident observation separately visible."
+            )
+            lines.append(
+                f"- **Within/across groups:** Within groups, {stats['within_group_unique_xy_count']} unique `(group,x,y)` combinations and "
+                f"{stats['within_group_coincident_extra_rows']} extra repeated rows; across groups, "
+                f"{stats['cross_group_coincident_xy_count']} shared coordinate site(s), {stats['cross_group_coincident_rows_involved']} involved rows, "
+                f"{stats['cross_group_coincident_extra_rows']} extra row(s) beyond one per distinct group per shared site, "
+                f"{stats['cross_group_coincident_group_pair_sites']} group-pair site(s), and {stats['cross_group_coincident_point_pairs']} cross-group row pair(s). "
+                f"Scatter alpha={stats['alpha']:.2f}; no jitter, sampling, deduplication or coordinate changes were applied."
+            )
+            if prepared["plot_data"]["subtitle"]:
+                lines.append(f"- **Title note:** {prepared['plot_data']['subtitle']}.")
         if prepared["group"]:
             lines.append(f"- **Groups:** `{prepared['group']['column']}`; both color and marker shape encode groups" + (", with distinct line styles for lines." if kind == "line" else "."))
         if kind == "line":
@@ -1559,24 +1810,43 @@ def caption_for(prepared: dict[str, Any]) -> str:
         lines.append("- **Inference:** No p-values or significance marks were computed or added.")
     elif kind == "histogram":
         lines.append(f"- **Distribution:** n={prepared['statistics']['n']}; {prepared['statistics']['bin_count']} bins; heights are {'probability density (bin count / (n × bin width))' if prepared['density'] else 'counts (density=false)'}.")
+        lines.append(f"- **Title note:** {prepared['statistics']['subtitle']}.")
         lines.append("- **Bin membership:** Every edge, count/height and contributing source row ID is stored in `evidence/visual-ledger.json`; the rightmost edge is included in the final bin.")
     elif kind == "boxplot":
         lines.append(f"- **Summary:** Boxes show Q1/median/Q3 using the declared `{prepared['percentile_method']}` percentile method; whiskers are observed extrema within Q1 − {prepared['whisker_iqr_multiplier']}×IQR and Q3 + {prepared['whisker_iqr_multiplier']}×IQR; points beyond are outliers.")
+        lines.append(f"- **Title note:** {prepared['statistics']['subtitle']}.")
         lines.append("- **Group values:** " + "; ".join(f"{box['group'] or 'all'}: n={box['n']}, Q1={box['q1']:.8g}, median={box['median']:.8g}, Q3={box['q3']:.8g}, whiskers=[{box['whisker_low']:.8g}, {box['whisker_high']:.8g}]" for box in prepared["plot_data"]["boxes"]) + ".")
         lines.append("- **Interpretation:** A boxplot summarizes a distribution; it is not an SD/SE error bar or a confidence interval.")
     elif kind == "heatmap":
         lines.append("- **Statistic:** Pearson product-moment correlation on pairwise-complete observations; color is fixed to r ∈ [-1, 1]. Exact n for every cell is recorded in the statistics and visual ledger" + (" and printed beside r." if prepared["show_n"] else "."))
+        lines.append(f"- **Title note:** {prepared['statistics']['subtitle']}.")
+        lines.append(
+            "- **Annotation contrast:** Each cell selects black or white text by the larger sRGB relative-luminance contrast against its actual "
+            f"{prepared['statistics']['cmap']} background; minimum selected contrast={prepared['statistics']['min_contrast_ratio']:.6g}:1. "
+            "Per-cell background/text colors and both candidate ratios are recorded; this is not a complete WCAG or final-size legibility certification."
+        )
+        lines.append(
+            "- **Axis-label key:** "
+            + "; ".join(
+                f"{_axis_label(variable)} = `{variable['column']}`" for variable in prepared["variables"]
+            )
+            + ". This declared key remains in the caption rather than an additional in-figure line to avoid overcrowding; any fuller abbreviations supplied in the case caption are preserved above."
+        )
         lines.append("- **Pairs:** " + "; ".join(f"{cell['y_variable']}–{cell['x_variable']}: r={cell['r']:.8g}, n={cell['n']}" for cell in prepared["plot_data"]["cells"] if cell["row"] <= cell["column"]) + ".")
     lines.extend(["", "The ledger supports recomputation of visual encodings; it does not by itself certify experimental validity, causality, complete accessibility, or compliance with an unspecified journal.", ""])
     return "\n".join(lines)
 
 
-def public_ledger(prepared: list[dict[str, Any]], case_id: str) -> dict[str, Any]:
+def _effective_mapping(item: dict[str, Any]) -> dict[str, Any]:
     mapping_keys = (
         "x", "y", "group", "category", "value", "error", "sort_x", "x_type",
         "categories", "density", "percentile_method", "whisker_iqr_multiplier",
         "variables", "show_n",
     )
+    return {key: copy.deepcopy(item[key]) for key in mapping_keys if key in item}
+
+
+def public_ledger(prepared: list[dict[str, Any]], case_id: str) -> dict[str, Any]:
     return {
         "schema_version": "scientific-visual-ledger/v1",
         "case_id": case_id,
@@ -1585,11 +1855,16 @@ def public_ledger(prepared: list[dict[str, Any]], case_id: str) -> dict[str, Any
                 "figure_id": item["figure_id"],
                 "kind": item["kind"],
                 "source": item["source"],
-                "mapping": {key: item[key] for key in mapping_keys if key in item},
+                "mapping": _effective_mapping(item),
                 "filters": item["filters"],
                 "filter_exclusions": item["filter_exclusions"],
                 "excluded_invalid": item["excluded_invalid"],
                 "encoding": _encoding_json(item["styles"]),
+                "subtitle": item["plot_data"].get("subtitle"),
+                **({
+                    "alpha": item["plot_data"]["alpha"],
+                    "coincidence": item["plot_data"]["coincidence"],
+                } if item["kind"] == "scatter" else {}),
                 "elements": item["ledger_elements"],
             }
             for item in prepared
@@ -1623,6 +1898,333 @@ def _set_axes(ax: Any, prepared: dict[str, Any]) -> None:
     ax.set_axisbelow(True)
 
 
+_LEGEND_LOCATIONS = ("upper left", "upper right", "lower left", "lower right")
+_LAYOUT_MAX_ITERATIONS = 12
+
+
+def _bbox_extents(bbox: Any) -> list[float]:
+    return [float(value) for value in bbox.extents]
+
+
+def _padded_bbox(bbox: Any, padding: float) -> Any:
+    return mtransforms.Bbox.from_extents(
+        float(bbox.x0) - padding,
+        float(bbox.y0) - padding,
+        float(bbox.x1) + padding,
+        float(bbox.y1) + padding,
+    )
+
+
+def _scatter_marker_bounds(collection: Any, clearance_px: float, dpi: float) -> list[Any]:
+    """Return actual per-marker display bounds, not a collection-wide extent.
+
+    PathCollection.get_window_extent() is intentionally not used: for the
+    offset-based scatter collections used here it can be empty/invalid.  Its
+    marker paths, scale matrices, and display-transformed offsets are reliable.
+    """
+    paths = collection.get_paths()
+    matrices = collection.get_transforms()
+    offsets = collection.get_offset_transform().transform(collection.get_offsets())
+    linewidths = collection.get_linewidths()
+    if not paths or len(matrices) == 0 or len(offsets) == 0:
+        return []
+    result = []
+    for index, center in enumerate(offsets):
+        if not all(math.isfinite(float(value)) for value in center):
+            continue
+        path = paths[index % len(paths)]
+        transform = mtransforms.Affine2D(matrices[index % len(matrices)])
+        local = path.get_extents(transform)
+        linewidth = float(linewidths[index % len(linewidths)]) if len(linewidths) else 0.0
+        padding = clearance_px + 0.5 + 0.5 * linewidth * dpi / 72.0
+        marker = mtransforms.Bbox.from_extents(
+            float(local.x0 + center[0]), float(local.y0 + center[1]),
+            float(local.x1 + center[0]), float(local.y1 + center[1]),
+        )
+        result.append(_padded_bbox(marker, padding))
+    return result
+
+
+def _line_data_bounds(line: Any, clearance_px: float, dpi: float) -> tuple[list[Any], list[Any]]:
+    """Measure line-vertex marker bounds and individual line-segment bounds."""
+    data = np.asarray(line.get_xydata(), dtype=float)
+    if data.ndim != 2 or data.shape[1] != 2 or len(data) == 0:
+        return [], []
+    display = line.get_transform().transform(data)
+    finite = np.all(np.isfinite(display), axis=1)
+    marker_style = mmarkers.MarkerStyle(line.get_marker())
+    marker_transform = marker_style.get_transform() + mtransforms.Affine2D().scale(
+        float(line.get_markersize()) * dpi / 72.0
+    )
+    local = marker_style.get_path().get_extents(marker_transform)
+    edge_width = line.get_markeredgewidth()
+    edge_width = 0.0 if edge_width is None else float(edge_width)
+    marker_padding = clearance_px + 0.5 + 0.5 * edge_width * dpi / 72.0
+    marker_bounds = []
+    for center in display[finite]:
+        marker = mtransforms.Bbox.from_extents(
+            float(local.x0 + center[0]), float(local.y0 + center[1]),
+            float(local.x1 + center[0]), float(local.y1 + center[1]),
+        )
+        marker_bounds.append(_padded_bbox(marker, marker_padding))
+
+    segment_bounds = []
+    segment_padding = clearance_px + 0.5 + 0.5 * float(line.get_linewidth()) * dpi / 72.0
+    for start, end in zip(display[:-1], display[1:]):
+        if not np.all(np.isfinite(start)) or not np.all(np.isfinite(end)):
+            continue
+        segment = mtransforms.Bbox.from_extents(
+            float(min(start[0], end[0])), float(min(start[1], end[1])),
+            float(max(start[0], end[0])), float(max(start[1], end[1])),
+        )
+        segment_bounds.append(_padded_bbox(segment, segment_padding))
+    return marker_bounds, segment_bounds
+
+
+def _intersection_area(left: Any, right: Any) -> float:
+    width = max(0.0, min(float(left.x1), float(right.x1)) - max(float(left.x0), float(right.x0)))
+    height = max(0.0, min(float(left.y1), float(right.y1)) - max(float(left.y0), float(right.y0)))
+    return width * height
+
+
+def _legend_collision_score(legend_bbox: Any, markers: list[Any], segments: list[Any]) -> dict[str, Any]:
+    marker_areas = [_intersection_area(legend_bbox, marker) for marker in markers]
+    segment_areas = [_intersection_area(legend_bbox, segment) for segment in segments]
+    marker_count = sum(area > 0 for area in marker_areas)
+    segment_count = sum(area > 0 for area in segment_areas)
+    return {
+        "collision_count": marker_count + segment_count,
+        "marker_collision_count": marker_count,
+        "line_segment_collision_count": segment_count,
+        "collision_area_px2": float(sum(marker_areas) + sum(segment_areas)),
+    }
+
+
+def _place_group_legend(
+    fig: Any,
+    ax: Any,
+    prepared: dict[str, Any],
+    data_artists: list[Any],
+) -> tuple[Any, dict[str, Any]]:
+    """Choose the least-colliding corner using measured display geometry."""
+    fig.canvas.draw()
+    clearance_px = max(
+        1.0,
+        # Reserve 0.75 em around each marker/segment: a marker merely touching
+        # a title's bounding box is still visually confusable with its handle.
+        float(prepared["export"]["min_font_pt"]) * float(fig.dpi) / 72.0 * 0.75,
+    )
+    markers: list[Any] = []
+    segments: list[Any] = []
+    for artist in data_artists:
+        if prepared["kind"] == "scatter":
+            markers.extend(_scatter_marker_bounds(artist, clearance_px, float(fig.dpi)))
+        else:
+            artist_markers, artist_segments = _line_data_bounds(artist, clearance_px, float(fig.dpi))
+            markers.extend(artist_markers)
+            segments.extend(artist_segments)
+
+    candidates = []
+    for location in _LEGEND_LOCATIONS:
+        legend = ax.legend(
+            title=prepared["group"]["label"],
+            frameon=False,
+            loc=location,
+        )
+        # An inside legend must not move the axes between candidate measurements.
+        legend.set_in_layout(False)
+        fig.canvas.draw()
+        legend_bbox = legend.get_window_extent(fig.canvas.get_renderer())
+        score = _legend_collision_score(legend_bbox, markers, segments)
+        candidates.append({"location": location, "legend_bbox_display_px": _bbox_extents(legend_bbox), **score})
+        legend.remove()
+
+    selected = min(
+        enumerate(candidates),
+        key=lambda item: (
+            item[1]["collision_count"],
+            item[1]["collision_area_px2"],
+            item[0],  # stable declared corner order breaks every exact tie
+        ),
+    )[1]
+    legend = ax.legend(
+        title=prepared["group"]["label"],
+        frameon=False,
+        loc=selected["location"],
+    )
+    legend.set_in_layout(False)
+    fig.canvas.draw()
+    evidence = {
+        "strategy": "minimum measured display-space collision count, then overlap area, over four corners; declared order breaks ties",
+        "selected_location": selected["location"],
+        "selected_collision_count": selected["collision_count"],
+        "selected_collision_area_px2": selected["collision_area_px2"],
+        "marker_count": len(markers),
+        "line_segment_count": len(segments),
+        "data_clearance_px": clearance_px,
+        "candidates": candidates,
+    }
+    return legend, evidence
+
+
+def _text_bounds_snapshot(fig: Any, margin_px: float) -> dict[str, Any]:
+    """Inspect every visible text artist against the real export canvas."""
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    figure_bbox = fig.bbox
+
+    # Axis objects retain Text instances for locator values just outside the
+    # current view interval.  Axis.draw() omits those ticks; treating their
+    # never-painted labels as canvas clipping would shrink an otherwise valid
+    # figure.  Distinguish those retained labels from labels actually drawn.
+    all_tick_labels: set[int] = set()
+    active_tick_labels: set[int] = set()
+    for axes in fig.axes:
+        for axis in (axes.xaxis, axes.yaxis):
+            lower, upper = sorted(float(value) for value in axis.get_view_interval())
+            for tick in [*axis.get_major_ticks(), *axis.get_minor_ticks()]:
+                location = float(tick.get_loc())
+                in_view = lower <= location <= upper
+                for label in (tick.label1, tick.label2):
+                    identity = id(label)
+                    all_tick_labels.add(identity)
+                    if tick.get_visible() and label.get_visible() and in_view:
+                        active_tick_labels.add(identity)
+
+    records = []
+    for text in fig.findobj(match=mtext.Text):
+        if id(text) in all_tick_labels and id(text) not in active_tick_labels:
+            continue
+        if not text.get_visible() or not str(text.get_text()).strip():
+            continue
+        bbox = text.get_window_extent(renderer=renderer)
+        extents = _bbox_extents(bbox)
+        if not all(math.isfinite(value) for value in extents):
+            raise VizError("LAYOUT_CLIPPED", "A visible text artist has non-finite window extents")
+        overflow = {
+            "left": max(0.0, float(figure_bbox.x0) + margin_px - float(bbox.x0)),
+            "bottom": max(0.0, float(figure_bbox.y0) + margin_px - float(bbox.y0)),
+            "right": max(0.0, float(bbox.x1) - float(figure_bbox.x1) + margin_px),
+            "top": max(0.0, float(bbox.y1) - float(figure_bbox.y1) + margin_px),
+        }
+        records.append(
+            {
+                "text": str(text.get_text()),
+                "bbox_display_px": extents,
+                "overflow_px": overflow,
+                "clipped": any(value > 0 for value in overflow.values()),
+            }
+        )
+    clipped = [item for item in records if item["clipped"]]
+    return {
+        "figure_bbox_display_px": _bbox_extents(figure_bbox),
+        "safety_margin_px": margin_px,
+        "text_count": len(records),
+        "clipped_count": len(clipped),
+        "clipped_text": clipped,
+        "texts": records,
+    }
+
+
+def _fit_text_to_figure(
+    fig: Any,
+    figure_id: str,
+    initial_rect: Iterable[float] = (0.0, 0.0, 1.0, 1.0),
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Iteratively reserve real measured margins without changing figure size."""
+    rect = [float(value) for value in initial_rect]
+    margin_px = max(1.0, float(fig.dpi) / 300.0)
+    initial_clipped: list[dict[str, Any]] | None = None
+    snapshot = _text_bounds_snapshot(fig, margin_px)
+    for iteration in range(_LAYOUT_MAX_ITERATIONS + 1):
+        if initial_clipped is None:
+            initial_clipped = copy.deepcopy(snapshot["clipped_text"])
+        if not snapshot["clipped_count"]:
+            evidence = {
+                "iterations": iteration,
+                "rect": rect,
+                "initial_clipped_text": initial_clipped,
+                "final": snapshot,
+            }
+            return evidence, snapshot
+        if iteration == _LAYOUT_MAX_ITERATIONS:
+            break
+
+        overflow = {
+            side: max(float(item["overflow_px"][side]) for item in snapshot["clipped_text"])
+            for side in ("left", "bottom", "right", "top")
+        }
+        # Constrained layout reallocates the *whole* available axis rectangle:
+        # for example, reserving space for a colorbar on the right can move a
+        # long y-tick label on the left.  Updating only the currently clipped
+        # side then ping-pongs between opposite edges without reaching a state
+        # that satisfies both.  Reserve the largest measured overflow on both
+        # sides of that axis together.  This is a deterministic feasibility
+        # search over successively smaller rectangles, not a label-specific
+        # adjustment, and every candidate is still checked against all text.
+        step_px = margin_px
+        horizontal_px = max(overflow["left"], overflow["right"])
+        vertical_px = max(overflow["bottom"], overflow["top"])
+        if horizontal_px:
+            delta = (horizontal_px + step_px) / float(fig.bbox.width)
+            rect[0] += delta
+            rect[2] -= delta
+        if vertical_px:
+            delta = (vertical_px + step_px) / float(fig.bbox.height)
+            rect[1] += delta
+            rect[3] -= delta
+        if rect[2] - rect[0] <= 0.02 or rect[3] - rect[1] <= 0.02:
+            break
+        engine = fig.get_layout_engine()
+        if engine is None:
+            break
+        engine.set(rect=tuple(rect))
+        snapshot = _text_bounds_snapshot(fig, margin_px)
+
+    examples = "; ".join(
+        f"{item['text']!r} bbox={item['bbox_display_px']}"
+        for item in snapshot["clipped_text"][:3]
+    )
+    raise VizError(
+        "LAYOUT_CLIPPED",
+        f"Figure {figure_id} text remains outside the fixed canvas after deterministic layout iterations: {examples}",
+    )
+
+
+def _finalize_layout(
+    fig: Any,
+    ax: Any,
+    prepared: dict[str, Any],
+    data_artists: list[Any],
+) -> dict[str, Any]:
+    rect: Iterable[float] = (0.0, 0.0, 1.0, 1.0)
+    legend_evidence = None
+    total_iterations = 0
+    initial_clipped_text: list[dict[str, Any]] | None = None
+    snapshot = None
+    needs_legend = prepared["kind"] in {"scatter", "line"} and bool(prepared["group"])
+    for _ in range(3):
+        text_layout, _ = _fit_text_to_figure(fig, prepared["figure_id"], rect)
+        if initial_clipped_text is None:
+            initial_clipped_text = text_layout["initial_clipped_text"]
+        rect = text_layout["rect"]
+        total_iterations += text_layout["iterations"]
+        if needs_legend:
+            _, legend_evidence = _place_group_legend(fig, ax, prepared, data_artists)
+        snapshot = _text_bounds_snapshot(fig, max(1.0, float(fig.dpi) / 300.0))
+        if not snapshot["clipped_count"]:
+            return {
+                "layout_iterations": total_iterations,
+                "layout_rect": list(rect),
+                "initial_clipped_text": initial_clipped_text,
+                "legend": legend_evidence,
+                "text_bounds": snapshot,
+            }
+    assert snapshot is not None
+    examples = "; ".join(item["text"] for item in snapshot["clipped_text"][:3])
+    raise VizError("LAYOUT_CLIPPED", f"Figure {prepared['figure_id']} layout still clips text after legend placement: {examples}")
+
+
 def render_figure(prepared: dict[str, Any], directory: Path) -> dict[str, dict[str, Any]]:
     export = prepared["export"]
     min_font = export["min_font_pt"]
@@ -1645,8 +2247,13 @@ def render_figure(prepared: dict[str, Any], directory: Path) -> dict[str, dict[s
             "ps.fonttype": 42,
         }
     ):
-        fig, ax = plt.subplots(figsize=(export["width_in"], export["height_in"]), constrained_layout=True)
+        fig, ax = plt.subplots(
+            figsize=(export["width_in"], export["height_in"]),
+            constrained_layout=True,
+            dpi=export["dpi"],
+        )
         kind = prepared["kind"]
+        data_artists: list[Any] = []
         if kind in {"scatter", "line"}:
             points = prepared["plot_data"]["points"]
             groups = sorted({point["group"] or "__all__" for point in points})
@@ -1657,12 +2264,11 @@ def render_figure(prepared: dict[str, Any], directory: Path) -> dict[str, dict[s
                 style = prepared["styles"][name]
                 label = "All" if name == "__all__" and prepared["group"] else name
                 if kind == "scatter":
-                    ax.scatter(xs, ys, s=30, c=[style["color"]], marker=style["marker"], edgecolors="#222222", linewidths=0.35, alpha=0.9, label=label)
+                    artist = ax.scatter(xs, ys, s=30, c=[style["color"]], marker=style["marker"], edgecolors="#222222", linewidths=0.35, alpha=prepared["plot_data"]["alpha"], label=label)
                 else:
-                    ax.plot(xs, ys, color=style["color"], marker=style["marker"], linestyle=style["linestyle"], linewidth=1.25, markersize=4.2, label=label)
+                    artist = ax.plot(xs, ys, color=style["color"], marker=style["marker"], linestyle=style["linestyle"], linewidth=1.25, markersize=4.2, label=label)[0]
+                data_artists.append(artist)
             _set_axes(ax, prepared)
-            if prepared["group"]:
-                ax.legend(title=prepared["group"]["label"], frameon=False)
         elif kind == "bar":
             plot_data = prepared["plot_data"]
             bars = plot_data["bars"]
@@ -1713,7 +2319,7 @@ def render_figure(prepared: dict[str, Any], directory: Path) -> dict[str, dict[s
             _set_axes(ax, prepared)
         else:  # heatmap
             matrix = np.asarray(prepared["plot_data"]["matrix"], dtype=float)
-            image = ax.imshow(matrix, cmap="coolwarm", vmin=-1, vmax=1, interpolation="nearest", aspect="equal")
+            image = ax.imshow(matrix, cmap=HEATMAP_CMAP_NAME, vmin=-1, vmax=1, interpolation="nearest", aspect="equal")
             labels = [_axis_label(item) for item in prepared["variables"]]
             ax.set_xticks(range(len(labels)), labels)
             ax.set_yticks(range(len(labels)), labels)
@@ -1721,15 +2327,21 @@ def render_figure(prepared: dict[str, Any], directory: Path) -> dict[str, dict[s
                 text = f"r={cell['r']:.3f}"
                 if prepared["show_n"]:
                     text += f"\nn={cell['n']}"
-                ax.text(cell["column"], cell["row"], text, ha="center", va="center", fontsize=min_font, color="#000000" if abs(cell["r"]) < 0.65 else "#FFFFFF")
+                ax.text(cell["column"], cell["row"], text, ha="center", va="center", fontsize=min_font, color=cell["text_color"])
             colorbar = fig.colorbar(image, ax=ax, shrink=0.88)
             colorbar.set_label("Pearson r", fontsize=min_font)
             colorbar.ax.tick_params(labelsize=min_font)
             colorbar.outline.set_linewidth(0.5)
         title = prepared["title"]
-        if kind == "bar":
-            title += "\n" + prepared["plot_data"]["subtitle"]
+        subtitle = prepared["plot_data"].get("subtitle", "")
+        if subtitle:
+            title += "\n" + subtitle
         ax.set_title(title)
+        try:
+            prepared["_render_layout"] = _finalize_layout(fig, ax, prepared, data_artists)
+        except Exception:
+            plt.close(fig)
+            raise
         outputs: dict[str, dict[str, Any]] = {}
         for fmt in export["formats"]:
             relative = f"figures/{prepared['figure_id']}.{fmt}"
@@ -2405,7 +3017,20 @@ def _expected_accessibility(prepared: list[dict[str, Any]]) -> dict[str, Any]:
                 "figure_id": item["figure_id"],
                 "background": "white",
                 "minimum_intended_font_pt": item["export"]["min_font_pt"],
+                "export_width_in": item["export"]["width_in"],
+                "placement_width_in": item["export"]["placement_width_in"],
+                "placement_scale": item["export"]["placement_scale"],
+                "effective_min_font_pt": item["export"]["effective_min_font_pt"],
                 "font_families": list(item["export"]["font_families"]),
+                **({
+                    "scatter_alpha": item["plot_data"]["alpha"],
+                    "unique_xy_count": item["statistics"]["unique_xy_count"],
+                    "coincident_extra_rows": item["statistics"]["coincident_extra_rows"],
+                } if item["kind"] == "scatter" else {}),
+                **({
+                    "heatmap_cmap": item["statistics"]["cmap"],
+                    "minimum_annotation_contrast_ratio": item["statistics"]["min_contrast_ratio"],
+                } if item["kind"] == "heatmap" else {}),
                 "group_encoding": _encoding_json(item["styles"]),
                 "redundant_group_encoding": item["kind"] in {"scatter", "line", "boxplot"},
                 "editable_svg_text": "svg" in item["export"]["formats"],
@@ -2417,6 +3042,8 @@ def _expected_accessibility(prepared: list[dict[str, Any]]) -> dict[str, Any]:
         "checks": [
             "white background",
             "minimum intended font size",
+            "declared placement width, placement scale and effective minimum font size; explicit placements below 7 pt are blocking",
+            "per-cell heatmap black/white contrast selection from actual coolwarm sRGB backgrounds",
             "redundant marker/line-style group encodings where grouped",
             "editable SVG text when requested",
             "missing Matplotlib glyph warnings are blocking",
@@ -2438,6 +3065,133 @@ def _expected_run_log(case_id: str, tables: dict[str, Table], prepared: list[dic
         lines.append(f"figure={item['figure_id']} kind={item['kind']} formats={','.join(item['export']['formats'])} excluded_invalid={len(item['excluded_invalid'])}")
     lines.append("status=partial (audit required before completion)")
     return "\n".join(lines) + "\n"
+
+
+def _profile(case_path: Path, spec_path: Path) -> None:
+    """Print a deterministic sources-only profile without preparing figures."""
+    _, spec, case_id = _case_and_spec(case_path, spec_path)
+    tables = load_sources(case_path, spec)
+    _source_snapshot_paths(tables)
+    profile = {
+        "schema_version": "scientific-viz-profile/v1",
+        "case_id": case_id,
+        "sources": [_source_public(tables[key]) for key in sorted(tables)],
+    }
+    _assert_no_machine_paths(profile)
+    sys.stdout.buffer.write(json_bytes(profile))
+
+
+def _plan(case_path: Path, spec_path: Path) -> None:
+    """Preflight preparation and delivery responsibilities without exporting."""
+    case, spec, case_id = _case_and_spec(case_path, spec_path)
+    contract = output_contract(case_path, case)
+    schema = contract.schema
+    tables = load_sources(case_path, spec)
+    _source_snapshot_paths(tables)
+    prepared = prepare_all(spec, tables)
+
+    figure_summaries = []
+    for item in prepared:
+        _assert_no_machine_paths(caption_for(item))
+        figure_summaries.append(
+            {
+                "figure_id": item["figure_id"],
+                "kind": item["kind"],
+                "source": item["source"],
+                "effective_mapping": _effective_mapping(item),
+                "filters": copy.deepcopy(item["filters"]),
+                "export": copy.deepcopy(item["export"]),
+            }
+        )
+
+    render_generated = sorted(
+        set(_manifest_paths(prepared, tables))
+        | {"evidence/manifest.json", "result.json"}
+    )
+    audit_generated = [AUDIT_REPORT_PATH]
+    agent_required = sorted(
+        set(contract.required_files) - set(render_generated) - set(audit_generated)
+    )
+    predicted_deliverables = _deliverable_paths(
+        prepared, tables, contract.required_files, schema
+    )
+    required_not_enumerated = sorted(
+        set(contract.required_files) - set(predicted_deliverables)
+    )
+
+    # This probe reuses the real projection/status logic only for top-level key
+    # availability and explicit unknown values.  It is not a generated result,
+    # and its deliberately empty nested values are never emitted or validated.
+    projection_probe = {
+        "case_id": case_id,
+        "status": "partial",
+        "figures": [],
+        "deliverables": predicted_deliverables,
+        "sources": [],
+        "analysis": {},
+        "uncertainty": [],
+        "changes": [],
+        "environment": "evidence/environment.json",
+        "artifacts": _core_artifacts(),
+    }
+    projected = _project_result(
+        projection_probe, schema, spec.get("result_values")
+    )
+    required_result_fields = schema.get("required", []) if schema is not None else []
+    missing_result_values = sorted(
+        key for key in required_result_fields if key not in projected
+    )
+
+    explicit_values = spec.get("result_values")
+    explicit_values = {} if explicit_values is None else explicit_values
+    known_result_fields = set(projection_probe) | set(RESULT_ALIASES)
+    result_value_errors: list[str] = []
+    if schema is not None:
+        properties = schema.get("properties", {})
+        properties = properties if isinstance(properties, dict) else {}
+        additional = schema.get("additionalProperties")
+        for key in sorted(explicit_values):
+            if key in known_result_fields:
+                continue  # Built-in conflicts were rejected by _project_result.
+            value_schema = properties.get(key)
+            if value_schema is None and isinstance(additional, dict):
+                value_schema = additional
+            if value_schema is not None:
+                result_value_errors.extend(
+                    validate_schema(explicit_values[key], value_schema, f"$.{key}")
+                )
+
+    completion_blockers = [
+        f"agent must supply required file: {path}" for path in agent_required
+    ]
+    completion_blockers.extend(
+        f"missing required result value: {key}" for key in missing_result_values
+    )
+    completion_blockers.extend(
+        f"invalid explicit result value: {error}" for error in result_value_errors
+    )
+    plan = {
+        "schema_version": "scientific-viz-plan/v1",
+        "case_id": case_id,
+        "render_ready": True,
+        "completion_blockers": sorted(completion_blockers),
+        "figures": figure_summaries,
+        "render_generated": render_generated,
+        "audit_generated": audit_generated,
+        "agent_required": agent_required,
+        "predicted_deliverables": predicted_deliverables,
+        "required_not_enumerated": required_not_enumerated,
+        "missing_result_values": missing_result_values,
+        "result_value_errors": result_value_errors,
+        "deferred": [
+            "real figure exports and all generated-file hashes",
+            "full generated-result JSON Schema audit",
+            "font, export-format, and byte-for-byte reproduction checks",
+            "visual quality, scientific validity, and causal interpretation review",
+        ],
+    }
+    _assert_no_machine_paths(plan)
+    sys.stdout.buffer.write(json_bytes(plan))
 
 
 def _render(case_path: Path, spec_path: Path, output: Path) -> None:
@@ -2741,6 +3495,82 @@ def _audit_svg(path: Path, export: dict[str, Any], figure_id: str) -> str:
         raise VizError("SVG_INVALID", f"Figure {figure_id} SVG cannot be parsed: {_safe_message(str(exc))}") from exc
 
 
+def _audit_pdf_font_resources(payload: bytes, figure_id: str) -> str:
+    """Check the classic indirect-object Type42 dialect emitted by Matplotlib.
+
+    This deliberately does not claim to parse arbitrary PDF object streams or to
+    certify glyph coverage.  Every discovered Type0 font must have a resolvable
+    ToUnicode stream and CIDFontType2 -> FontDescriptor -> FontFile2 chain.
+    """
+    failure_prefix = f"Figure {figure_id} PDF font resources"
+    objects: dict[int, bytes] = {}
+    object_pattern = re.compile(rb"(?m)^(\d+)\s+(\d+)\s+obj\b[ \t\r\n]*(.*?)\s*endobj", re.DOTALL)
+    for match in object_pattern.finditer(payload):
+        number = int(match.group(1))
+        if int(match.group(2)) != 0:
+            raise VizError("PDF_FONT_RESOURCE", failure_prefix + " use a nonzero object generation outside the supported Matplotlib Type42 dialect")
+        if number in objects:
+            raise VizError("PDF_FONT_RESOURCE", failure_prefix + f" contain duplicate indirect object {number}")
+        objects[number] = match.group(3)
+
+    def reference(body: bytes, key: bytes, owner: str) -> int:
+        match = re.search(rb"/" + key + rb"\s+(\d+)\s+0\s+R\b", body)
+        if not match:
+            raise VizError("PDF_FONT_RESOURCE", failure_prefix + f": {owner} lacks an indirect /{key.decode('ascii')} reference")
+        number = int(match.group(1))
+        if number not in objects:
+            raise VizError("PDF_FONT_RESOURCE", failure_prefix + f": {owner} /{key.decode('ascii')} target {number} 0 R is missing")
+        return number
+
+    type0_fonts = [
+        (number, body)
+        for number, body in objects.items()
+        if re.search(rb"/Type\s*/Font\b", body) and re.search(rb"/Subtype\s*/Type0\b", body)
+    ]
+    if not type0_fonts:
+        raise VizError(
+            "PDF_FONT_RESOURCE",
+            failure_prefix + " contain no parseable Type0 font; only the current Matplotlib Type42 classic-object dialect is accepted",
+        )
+    summaries: list[str] = []
+    for font_number, font in type0_fonts:
+        base_match = re.search(rb"/BaseFont\s*/([^\s/\[\]<>()]+)", font)
+        if not base_match:
+            raise VizError("PDF_FONT_RESOURCE", failure_prefix + f": Type0 object {font_number} lacks BaseFont")
+        base_font = base_match.group(1).decode("ascii", "replace")
+        to_unicode_number = reference(font, b"ToUnicode", f"Type0 object {font_number}")
+        if not re.search(rb"\bstream\r?\n", objects[to_unicode_number]):
+            raise VizError("PDF_FONT_RESOURCE", failure_prefix + f": ToUnicode object {to_unicode_number} is not a stream")
+        descendants_match = re.search(rb"/DescendantFonts\s*\[(.*?)\]", font, re.DOTALL)
+        if not descendants_match:
+            raise VizError("PDF_FONT_RESOURCE", failure_prefix + f": Type0 object {font_number} lacks DescendantFonts")
+        descendant_numbers = [int(item) for item in re.findall(rb"(\d+)\s+0\s+R\b", descendants_match.group(1))]
+        if not descendant_numbers:
+            raise VizError("PDF_FONT_RESOURCE", failure_prefix + f": Type0 object {font_number} has no descendant font reference")
+        font_file_numbers: list[int] = []
+        for descendant_number in descendant_numbers:
+            if descendant_number not in objects:
+                raise VizError("PDF_FONT_RESOURCE", failure_prefix + f": descendant font object {descendant_number} is missing")
+            descendant = objects[descendant_number]
+            if not re.search(rb"/Subtype\s*/CIDFontType2\b", descendant):
+                raise VizError("PDF_FONT_RESOURCE", failure_prefix + f": descendant object {descendant_number} is not CIDFontType2")
+            descriptor_number = reference(descendant, b"FontDescriptor", f"CIDFontType2 object {descendant_number}")
+            descriptor = objects[descriptor_number]
+            if not re.search(rb"/Type\s*/FontDescriptor\b", descriptor):
+                raise VizError("PDF_FONT_RESOURCE", failure_prefix + f": object {descriptor_number} is not a FontDescriptor")
+            font_file_number = reference(descriptor, b"FontFile2", f"FontDescriptor object {descriptor_number}")
+            font_file = objects[font_file_number]
+            if not re.search(rb"/Length1\s+\d+\b", font_file) or not re.search(rb"\bstream\r?\n", font_file):
+                raise VizError("PDF_FONT_RESOURCE", failure_prefix + f": FontFile2 object {font_file_number} lacks Length1 or a stream")
+            font_file_numbers.append(font_file_number)
+        summaries.append(
+            f"BaseFont={base_font} [subset={'yes' if '+' in base_font else 'no'}; Type0 object {font_number}; "
+            f"CIDFontType2; FontFile2 object(s) {','.join(str(item) for item in font_file_numbers)} with embedded stream resource; "
+            f"ToUnicode object {to_unicode_number} with stream resource]"
+        )
+    return "; ".join(summaries)
+
+
 def _audit_pdf(path: Path, export: dict[str, Any], figure_id: str) -> str:
     try:
         payload = path.read_bytes()
@@ -2761,7 +3591,11 @@ def _audit_pdf(path: Path, export: dict[str, Any], figure_id: str) -> str:
     width, height = float(media.group(1)), float(media.group(2))
     if abs(width - export["width_in"] * 72) > 0.2 or abs(height - export["height_in"] * 72) > 0.2:
         raise VizError("PDF_SIZE", f"Figure {figure_id} PDF MediaBox does not match physical dimensions")
-    return f"PDF signature, xref, trailer, startxref/EOF, MediaBox and one page checked"
+    font_resources = _audit_pdf_font_resources(payload, figure_id)
+    return (
+        "PDF signature, xref, trailer, startxref/EOF, MediaBox and one page checked; "
+        "Type42 font resource chains checked: " + font_resources
+    )
 
 
 def _validate_provenance_figures(provenance: dict[str, Any], prepared: list[dict[str, Any]]) -> None:
@@ -3111,7 +3945,7 @@ def _audit(case_path: Path, spec_path: Path, output: Path) -> bool:
                 "figure_file_integrity",
                 "; ".join(inspected)
                 + f"; compared all {compared} requested PNG/SVG/PDF export(s) byte-for-byte with fresh render_figure output in a temporary directory; "
-                "retained PNG decode/size/dpi/nonblank, SVG XML/editable-text/physical-size, PDF signature/xref/trailer/startxref/EOF/page/MediaBox checks; verified complete evidence manifest hashes.",
+                "retained PNG decode/size/dpi/nonblank, SVG XML/editable-text/physical-size, PDF signature/xref/trailer/startxref/EOF/page/MediaBox and current-Matplotlib Type42 FontFile2/ToUnicode resource-chain checks; verified complete evidence manifest hashes.",
             )
         )
 
@@ -3163,13 +3997,14 @@ def _audit(case_path: Path, spec_path: Path, output: Path) -> bool:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Render and independently audit evidence-ledgered scientific figures")
+    parser = argparse.ArgumentParser(description="Profile, plan, render and independently audit evidence-ledgered scientific figures")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    for command in ("render", "audit"):
+    for command in ("render", "audit", "profile", "plan"):
         sub = subparsers.add_parser(command)
         sub.add_argument("--case", required=True, help="Path to case.json")
         sub.add_argument("--spec", required=True, help="Path to figure_spec.json")
-        sub.add_argument("--output", required=True, help="Output directory")
+        if command in {"render", "audit"}:
+            sub.add_argument("--output", required=True, help="Output directory")
     return parser
 
 
@@ -3178,12 +4013,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     case_path = Path(args.case).expanduser().resolve()
     spec_path = Path(args.spec).expanduser().resolve()
-    output = Path(args.output).expanduser().resolve()
     try:
         if args.command == "render":
+            output = Path(args.output).expanduser().resolve()
             _render(case_path, spec_path, output)
-        else:
+        elif args.command == "audit":
+            output = Path(args.output).expanduser().resolve()
             _audit(case_path, spec_path, output)
+        elif args.command == "profile":
+            _profile(case_path, spec_path)
+        else:
+            _plan(case_path, spec_path)
         return 0
     except VizError as exc:
         print(f"scientific_viz {args.command} failed [{exc.code}]: {_safe_message(exc.message)}", file=sys.stderr)

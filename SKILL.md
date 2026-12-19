@@ -23,6 +23,20 @@ DejaVu Sans is the default Matplotlib font. CJK or special characters require an
 
 This Skill's bundled adapters accept CSV/headerless text and read-only SQLite. If the supplied material is XLS, XLSX, PDF, another database, or another unsupported form, use only an actually available, documented tool to extract it into the work directory and preserve the source/extraction record. If no such tool exists, deliver a partial result with the exact blocker rather than inventing data.
 
+## Profile the source and preflight the delivery
+
+Create a sources-only `figure_spec.json` containing `spec_version`, the exact `case_id` and declared `sources`; do not guess scientific meanings or units from column names. Run:
+
+```bash
+python <skill-dir>/scripts/scientific_viz.py profile \
+  --case <actual-case.json> \
+  --spec <work-directory>/figure_spec.json
+```
+
+`profile` prints deterministic source hashes, row/column counts, missing/non-finite counts, distinct counts and numeric ranges to stdout. It does not create an output directory or recommend scientific interpretations. If saving the JSON, redirect it to a file under the work directory, never into the future render output.
+
+After adding complete `figures`, run the same script with `plan` instead of `profile`. `plan` performs the real source preparation and contract projection without exporting. Review its effective mappings, `agent_required`, `missing_result_values`, `result_value_errors`, `predicted_deliverables` and `required_not_enumerated` before rendering. Supply every `agent_required` file with genuine case-specific content before audit. A successful plan is not a figure export, complete schema audit, visual inspection or scientific approval; its `deferred` checks remain mandatory.
+
 ## Plan the figure before rendering
 
 Read `references/figure-spec.md` and write a case-specific `figure_spec.json` in the work directory.
@@ -35,12 +49,16 @@ For every figure, state:
 - error bars as SD, SE or none, with ddof where applicable;
 - correlation cells as pairwise-complete Pearson r with exact n;
 - percentile method and whisker definition for boxplots;
-- final physical width/height, DPI, formats, minimum font size and real font fallback list;
+- final physical width/height, actual downstream `export.placement_width_in` when the case specifies one, DPI, formats, minimum original and placement-effective font size, and real font fallback list;
 - a caption that distinguishes observed results from interpretation and uncertainty.
+
+Only the mapping fields documented in `references/figure-spec.md` drive rendering. Put the scientific claim and chart-choice rationale in the caption or a work record; adding undocumented keys to FigureSpec does not deliver them. When `placement_width_in` is declared, `min_font_pt × placement_width_in / width_in` must be at least 7 pt or rendering fails with `PLACEMENT_FONT_TOO_SMALL`. Prefer re-layout at the real target width over enlarging a wide figure merely to pass arithmetic; inspect the actual target-size rendering.
 
 Use position/length on shared scales for accurate comparison. Bars use a zero baseline. Bar `show_n` defaults to true and places exact `n=<integer>` labels outside error ranges (or bar ends when errors are none), including below negative bars; keep the generated second title line and caption truthful about SD/SE/none and n placement. Set `show_n=false` only when intended: the figure and caption then explicitly say that bar n labels are not shown. Use log scales only for positive values with declared exclusions. Do not use pie charts by default for unordered comparisons, dual axes to imply agreement, or color as the only group channel. The bundled renderer enforces conservative physical category budgets; widen the final figure or use a scientifically authorized explicit filter/new figure instead of hiding categories.
 
 The renderer supports scatter, line, bar, histogram, boxplot and Pearson heatmap. It does not invent p-values, significance stars, causal interpretations, journal rules, or missing scientific metadata. Use another available method only when the case requires it and its exact assumptions and source can be recorded; otherwise state the limitation.
+
+Scatter uses alpha 0.60 by default while preserving every original coordinate and source row ID. It computes exact unique-coordinate and coincidence counts globally, within groups and across groups; captions disclose them. Every scatter displays total n, and exact coincidence adds unique-site/max-row information to the subtitle. Grouped scatter/line legends use measured point/line collisions to choose a deterministic corner rather than relying on Matplotlib's unreliable automatic placement for scatter artists. Export also checks actual text extents against fixed figure bounds and applies a deterministic constrained-layout correction; unrecoverable clipping fails with `LAYOUT_CLIPPED`. Transparency improves density reading but cannot make coincident observations individually visible; never claim otherwise. Histogram and boxplot subtitles expose verified n and bin/whisker definitions. Heatmap subtitles define r and pairwise-complete n, and each annotation chooses black or white by the higher computed contrast against its actual cell background. These checks do not certify every grayscale or color-vision condition.
 
 ## Render without overwriting prior work
 
@@ -82,7 +100,9 @@ python <skill-dir>/scripts/scientific_viz.py audit \
   --output <candidate-output-directory>
 ```
 
-The audit reloads the actual sources, recomputes every plot-data/statistics/ledger element, checks source and contract hashes, verifies both byte-identical code entrypoints and the complete evidence manifest, validates public result references and required files, reopens exports, rerenders every figure in a temporary directory, compares the requested PNG/SVG/PDF content byte-for-byte under the recorded environment, and applies the supported recursive schema checks. A failed or repeated audit is deterministic; a different pre-existing `validation.json` is never overwritten.
+If audit fails only because an additional required file or an allowed free-text content field is missing, preserve the failed `validation.json` by moving it into an audit-history directory under the work area, add the genuine missing content, and rerun audit in the same output. Do not delete failure evidence or add historical reports to public deliverables. If the case, specification, source or renderer changed, all hash-bound evidence is stale: preserve the old candidate and render into a new empty directory instead. Never overwrite a different pre-existing audit report.
+
+The audit reloads the actual sources, recomputes every plot-data/statistics/ledger element, checks source and contract hashes, verifies both byte-identical code entrypoints and the complete evidence manifest, validates public result references and required files, reopens exports, checks the current Matplotlib Type42 PDF FontFile2/ToUnicode resource chain, rerenders every figure in a temporary directory, compares the requested PNG/SVG/PDF content byte-for-byte under the recorded environment, and applies the supported recursive schema checks. The PDF check is intentionally limited to the documented current-Matplotlib object structure; it is not universal PDF-parser, font-substitution or cross-viewer certification. A failed or repeated audit is deterministic; a different pre-existing `validation.json` is never overwritten.
 
 A zero exit is necessary but not sufficient for scientific quality. Inspect the actual final-size PNGs with the available image viewer, including long labels, legends, units, error bars, cell annotations, clipping, font substitution and visual hierarchy. For multiple figures, inspect every panel or a readable contact sheet plus full-size uncertain panels. Record what was actually seen and what remains `not_checked`; a model's visual self-score is not a numerical correctness proof.
 
