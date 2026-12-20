@@ -1,12 +1,12 @@
-# Scientific Data Visualization Skill（V3 公开提交候选）
+# Scientific Data Visualization Skill（V4 本地候选）
 
-> **状态声明：**本目录是在八文件本地冻结候选之外单独建立的公开版本，仅加入真实 `GITHUB_URL.txt` 并调整本状态说明。用户已明确授权更新原公开仓库并创建一次 V3 正式 Attempt；实际公开 commit、提交回执和最终评分以项目 `execution/` 中的 V3 记录为准。V2 的官方成绩 **79.3333/100** 仅作历史基准，不是 V3 成绩，也不能证明 V3 提分。
+> **状态声明：**V4 已在当前渲染器 SHA256 `ba456b2c2afe67070e86d31255cd37666a109021a1c7cd3b5a7f1c04fa625d0d` 上完成本地最终验证：158/158测试、四真实案例44/44 acceptance与112/112 repeat/replay、六例压力双run 116/116一致，以及新的冷启动5/5 acceptance与23/23 repeat/replay一致。V4 尚未公开发布、未正式提交、没有官方成绩；这些是限定环境的本地证据，不是正式 Harness 对照或官方提分结论。**V3 已公开发布并正式提交：公开 commit `3f7e2538`，Attempt `172177` 的最终官方成绩为 `80.3333/100`。** V2 的 **79.3333/100** 与 V3 的 **80.3333/100** 均只属于各自历史版本。项目级完整记录见 `V4_VALIDATION.md`，下文 V3 数值仍只对应所记录脚本和环境。
 
 ## 好任务
 
 科研图常见的高风险问题不是缺少绘图函数，而是任务要求、数据口径、统计定义、视觉编码和导出文件之间失去对应关系：均值与误差棒可能来自不同样本，图中类别可能被静默删去，颜色与图例可能不一致，位图可能尺寸或分辨率不合要求，图件也可能无法由交付代码复跑。
 
-本作品将任务限定为“从实际 CSV、无表头文本或只读 SQLite 查询生成可核验科研图，并保留逐元素证据”。目标是让复核者能够从源行重新计算统计值、检查每个视觉元素、运行同一代码并审核真实导出文件，而不是只阅读一段绘图建议或一张无法追溯的图片。V3 增加任务来源可追溯的机械 acceptance 断言，但不把所写断言等同于任意自然语言理解或完整科学验收。
+本作品将任务限定为“从实际 CSV、无表头文本或只读 SQLite 查询生成可核验科研图，并保留逐元素证据”。目标是让复核者能够从源行重新计算统计值、检查每个视觉元素、运行同一代码并审核真实导出文件，而不是只阅读一段绘图建议或一张无法追溯的图片。当前 V4 文档候选沿用 V3 增加的任务来源可追溯机械 acceptance 断言，但不把所写断言等同于任意自然语言理解或完整科学验收。
 
 ## 好作品
 
@@ -14,7 +14,9 @@
 
 当任务要求科研数据图、图注、误差棒或统计标注、数据到图件一致性检查、300 dpi 位图、可编辑 SVG 或 PDF 导出时使用。纯数据清洗、论文写作、装饰性图像生成和未经定义的统计推断不属于本 Skill 的触发范围。
 
-运行前读取实际 `case.json`、`task.md`、数据字典和材料；若平台另外提供 `environment/resources.yaml`，再读取该外部环境元数据。它不是八文件 Skill 包内的组成文件。FigureSpec 明确记录来源、字段、单位、过滤、缺失值处置、统计定义、编码、图注、物理尺寸和导出规格。原始数据不修改；不静默抽样、去重、删除离群值或进行 Top-N 截断。
+Harbor 执行时读取实际 `/input/case.json` 和所提供的 `task.md`；可移植 CLI 则读取当次实际 case/task。数据字典、论文、材料及其他可选文件只按实际提供或引用的名称和路径读取，不假定它们存在，也不固定猜测 `data_dictionary.md` 等文件名。若平台另外提供 `environment/resources.yaml`，再读取该外部环境元数据；它不是八文件 Skill 包内的组成文件。FigureSpec 明确记录来源、字段、单位、过滤、缺失值处置、统计定义、编码、图注、物理尺寸和导出规格。原始数据不修改；不静默抽样、去重、删除离群值或进行 Top-N 截断。
+
+实际 PDF 及原论文/引用论文是只读事实来源，须读取原文件并记录提取工具、版本和页码等定位。Harbor 的 PDF 解析没有预提取答案层；本地提取文本只能作为由原文件生成的阅读辅助，不能依赖、索要或编造答案层，也不能替代对任务关键原文的核对。材料缺失、证据不足以判断、工具或命令运行失败必须分别记录，不得混成笼统失败或用来补造科学内容。
 
 ### 任务转写与 acceptance 终门
 
@@ -50,13 +52,25 @@ python <skill-dir>/scripts/scientific_viz.py audit --case <actual-case.json> --s
 
 `render` 先执行同一内存终门前检查，再在 staging 中导出、重读真实 JSON/SVG 并复检；已执行失败会清理 staging 且不提交 output。最终 result 和 Agent 文件仍可 deferred，因此成功提交的 render 仍是 provisional `partial`，不表示 acceptance 全部通过。
 
-`audit` 在源数据重载与重算、required files、真实导出、fresh rerender、manifest 和 success-candidate output contract 之后执行最后的 `task_requirements`。最终成功不允许 deferred；失败写逐项 acceptance 报告并降级 result。相同成功或失败审核的 validation bytes 确定一致，不同既有报告不覆盖。
+`audit` 在源数据重载与重算、required files、真实导出、fresh rerender、manifest 和 success-candidate output contract 之后执行最后的 `task_requirements`。最终成功不允许 deferred；失败写逐项 acceptance 报告并降级 result。交付成功声明前必须在最终目的地完成首次最终 audit；第二次相同 audit 只是在需要字节确定性证据时执行的可选复验，不是普通交付的隐式必需步骤。相同成功或失败审核的 validation bytes 确定一致，不同既有报告不覆盖。
+
+### Harbor 路径、公开预算与诚实交付
+
+- 制作提交包时，根 `SKILL.md` 及所需文本资源位于 `/app/submission`；评测器把实际 Skill 安装到 `/skills/weekly-skill`。执行时原始输入为 `/input/case.json` 与所提供的 `task.md`，中间文件在 `/app/work`，最终实际结果和可编辑产物在 `/app/output`。`/app/output/result.json` 必须含准确 `case_id` 和原 `output_contract` 的全部字段。上述 Harbor 路径不取代文档中的可移植 `<skill-dir>`、`<actual-case.json>`、`<work-directory>` CLI。
+- 官方公开执行预算为 **64 次模型请求、900 秒、每次响应含推理最多 16384 tokens**。不把它们自行均分到三个案例，不虚构每案独立时间/请求预算或实际消耗。合同和已有证据允许时，尽早在 `/app/output` 保存含真实来源、不确定性、变更记录和限制的诚实 partial，再在 `/app/work` 保留迭代并逐步完善，避免到最后才首次写交付。
+- `material_missing` 表示所需材料未提供或缺失，`cannot_determine` 表示现有证据无法支持唯一判断，`execution_failed` 表示查询、提取、渲染、审核或预览失败/所需工具不可用。三者在合同允许的字段或独立证据中分别说明；严格 `additionalProperties:false` 时不擅加公共字段。
+- 仅当实际任务要求可编辑 Office、幻灯片或图示产物时，才同时以真实工具渲染 PDF/PNG 预览并实际检查，记录工具、版本和路径。工具不可用或渲染失败时保留诚实 partial 和明确 blocker，不伪造预览或软件状态。纯图件任务不因此增加 Office 交付；运行时二进制预览也不打入文本 Skill 提交包。
+- 独立任务覆盖复核、独立统计复算等必须由真正独立的复核者或实现完成。没有可用独立 reviewer 时，相关项明确保留 `not_checked` 和原因，不虚构 reviewer、报告或通过结论；重复同一 renderer audit 不会变成独立复核。
 
 ### 图型、窄栏布局与灰度热图
 
 支持 `scatter`、`line`、`bar`、`histogram`、`boxplot` 和 Pearson `heatmap`。CSV 适配器支持有/无表头、显式列名、分隔符、缺失标记和过滤；SQLite 使用只读、query-only 连接，仅接受单条 `SELECT` 或 `WITH ... SELECT`。
 
 `bar` 明确区分 SD、SE 与无误差棒并记录 ddof，默认在图上标注各类别 n；直方图保留 bin 成员并显示 n/bin/计数或密度定义；箱线图保留四分位数、须和离群点源行，并在图内给出须定义和各组 n；热图采用 pairwise-complete Pearson r，记录每个单元的精确 n，在计算前缩放以避免极端有限值溢出。
+
+V4 的 SD/SE 以每组首个有限观测 `c` 为平移中心，令 `deviations=[x_i-c]`，计算 `S1=math.fsum(deviations)`、`S2=math.fsum(d*d for d in deviations)`，并按 `(S2*n-S1*S1)/(n*(n-ddof))` 求方差，避免从已舍入的均值计算离差及单独舍入修正商；`SE=SD/math.sqrt(n)`。负分子只在8 ulp减法舍入界内归零，实质性负值明确报 `STAT_NUMERIC`。方差分母和 ddof 语义不变。该约定仍是浮点计算，不承诺精确十进制或所有溢出/舍入场景免疫。
+
+普通柱 n 标签碰撞恢复按非负柱向上/正侧与负柱向下/负侧的 vertical anchor 分别分区，每个分区独立按 x 顺序交错奇数位标签，另一行留在原 anchor；不再用跨正负分区的全局 x 奇偶分配行。文字、字号、类别顺序、统计和 prepared plot data 不变，残余碰撞仍阻断。
 
 散点默认 alpha=0.60，不抽样、不去重、不抖动或改坐标；结构化结果与图注记录全局、组内和跨组的精确重合统计。所有散点显示总 n，存在重合时增加唯一坐标数和单点最大行数。`export.placement_width_in` 将实际下游放置宽度及缩放后字号纳入审核，显式声明且等效字号低于 7 pt 时阻断。
 
@@ -84,13 +98,37 @@ V3 在 `placement_width_in <= 4.0` 时直接按真实目标尺寸重排：用实
 
 ### 依赖与限制
 
-运行依赖为 Python 标准库、NumPy、Matplotlib 和 Pillow，使用 Agg 后端；实测版本为 Python 3.12.14、NumPy 2.5.3、Matplotlib 3.11.2、Pillow 12.3.0。唯一运行脚本为本包 `scripts/scientific_viz.py`，第三方包来源为各自的官方 Python 包发行版。平台运行使用实际预装版本；若平台另外提供 `environment/resources.yaml`，用它核对外部环境，但该文件不在八文件 Skill 包内。已验证环境无需联网或安装；独立本地环境若缺包且允许安装，可执行 `python -m pip install numpy==2.5.3 matplotlib==3.11.2 pillow==12.3.0`。其他版本未认证逐字节一致。
+运行依赖为 Python 标准库、NumPy、Matplotlib 和 Pillow，使用 Agg 后端；V3 记录的实测版本为 Python 3.12.14、NumPy 2.5.3、Matplotlib 3.11.2、Pillow 12.3.0，这不构成 V4 完整验证。唯一运行脚本为本包 `scripts/scientific_viz.py`，第三方包来源为各自的官方 Python 包发行版。平台运行使用实际预装版本；若平台另外提供 `environment/resources.yaml`，用它核对外部环境，但该文件不在八文件 Skill 包内。该 V3 记录环境无需联网或安装；独立本地环境若缺包且允许安装，可执行 `python -m pip install numpy==2.5.3 matplotlib==3.11.2 pillow==12.3.0`。其他版本未认证逐字节一致。
 
 字体必须实际存在并覆盖图中字符；默认使用 Matplotlib 的 DejaVu Sans，中文或特殊字符通过 `export.font_families` 声明真实安装的回退字体，缺字警告会阻断。资源包不携带私有路径、账号凭证或预下载正式案例。
 
-JSON Schema 仅支持文档列出的子集，未知约束明确失败。字节级复现要求相同渲染器、依赖版本和字体环境。审核和 acceptance 不证明任意自然语言完整理解、独立统计实现验证、实验设计、因果关系、完整 WCAG/CVD、所有查看器的 PDF 字体嵌入或任何未指定期刊的投稿合规。XLS/XLSX 等未内置适配器需要实际可用的提取工具，否则交付部分结果并说明阻断原因。
+JSON Schema 仅支持文档列出的子集，未知约束明确失败。字节级复现要求相同渲染器、依赖版本和字体环境。审核和 acceptance 不证明任意自然语言完整理解、独立统计实现验证、实验设计、因果关系、完整 WCAG/CVD、所有查看器的 PDF 字体嵌入或任何未指定期刊的投稿合规。
 
-## 本地候选能力与限定证据（非官方结论）
+十进制整数字符串的精确解析受运行时 Python 整数字符串 digit limit（例如受影响运行时的 `sys.int_max_str_digits`）约束；Python `int` 运算的任意精度不等于接受无限位输入。对超限字符串，V4 保持既有 profile 的非有限数值计数路径，并在需要精确整数的其他场景保留显式拒绝/错误行为，不静默转成 float，也不声称能够处理无限位整数。
+
+XLS/XLSX 等未内置适配器需要实际可用的提取工具，否则交付部分结果并说明阻断原因。
+
+## 好效果
+
+### 当前 V4 的对照与效果边界
+
+V4 已开展同一输入、同一运行环境下的冻结 V3/V4 renderer 对照，覆盖普通科学 JSON、真实案例图形导出、数值反例、显示坐标碰撞和热图复杂度；这些记录只支持相应的局部正确性、布局和算法改进。当前没有完整 fresh-Agent 的无 Skill 基线对照，也没有 V4 正式 Harness 成绩或官方提分结论。
+
+- **任务与正确性：**158/158历史及V4测试通过；红队实际发现的长中文tick、密集n、大整数过滤、SQLite typed category、抵消均值、严格来源schema和multiline行号问题均有修复前后证据。大偏移SD/SE反例由错误值改为独立公式支持的`sqrt(4/3)`与`2/3`。
+- **完整执行：**四真实案例44/44 acceptance、112/112 repeat/replay，六例压力双run 116/116一致；新的独立冷启动在严格SQLite合同下5/5 acceptance、23/23文件一致。所有数字均绑定当前`ba456b2c…d0d`渲染器及`validation/v4/`原始记录。
+- **视觉与兼容性：**普通无碰撞真实/压力图形42/42与V3字节一致；碰撞用例只在实测需要时重排。26张当前最终PNG逐张目检，统计和视觉仍不冒充实验、因果、完整WCAG/CVD或期刊认证。
+- **算法改进：**热图`Row.__eq__`热点由19,077,660次降为0，科学JSON和ID顺序不变；未重跑旧8240行计时，因此不宣称标准化提速倍数。
+- **文档可执行性：**补充Harbor路径、公开预算、尽早partial、实际文件/PDF、条件预览、分类失败和独立复核边界，属于说明完整性变化，不单独证明科研图质量或分数提高。
+
+平台若提供对照，应以相同输入、模型、工具、预算和重复次数的实际记录评价，参赛者不自行生成 whiteboard 或官方对照。
+
+### 只读性能审计的局部观察（不是 V4 验收）
+
+`validation/v4/performance-audit/` 的只读审计针对其记录时 SHA256 为 `a2fb6f5c0a11f29d94838c95cdf0446be5946416e9ad6f604bbef82f502fb34f` 的脚本快照。其 1030 行 Concrete 本地代理流程记录了 57.890 秒核心 CLI 总时长，包含 profile、plan、render、首次 audit 和第二次 repeat audit；该次首次最终 audit 记录 13/13 acceptance，第二次复验后 30/30 文件字节不变。它证明这些具体命令在该次本地环境可运行，但**不等于 V4 完整测试通过**：总时长包含现已标为可选的第二次 audit，不是对当前脚本重新计时，也不是完整正式 Agent/Harness 冷启动时间。
+
+同一历史审计快照发现 H1 性能风险：热图排除行的列表 membership 造成平方级 `Row.__eq__`。8240 行探针的单次 `prepare_figure` 实测 258.589 秒；按当时 plan/render/audit/repeat 四次 prepare 推算为 1034.356 秒，超过 900 秒，且未含绘图和 I/O。当前 V4 已在每格使用 row-ID 集合，同一1030行热图cProfile中的该热点由19,077,660次降为**0**，科学JSON、source/exclusion ID及顺序保持不变；箱线图同类membership也改为ID集合。旧8240行计时未在当前脚本重跑，profile调用次数也不完全相同，因此这里只宣称热点消除和科学等价证据，不宣称标准化提速倍数或任意规模下满足900秒预算。
+
+## V3 历史本地证据（非 V4 验证；官方提交回执单列）
 
 最终本地渲染器 SHA256 为 `a2fb6f5c0a11f29d94838c95cdf0446be5946416e9ad6f604bbef82f502fb34f`。以下数字只对应这一脚本及项目 `validation/v3/` 中保留的实际记录，不把早期哈希、隔离实验或执行者自述合并成新的通过结论。
 
@@ -100,4 +138,11 @@ JSON Schema 仅支持文档列出的子集，未知约束明确失败。字节�
 - **未见任务与最小示例：** V2 和旧 V3 首次冷启动均因不能表达指定类别顺序而 partial；加入通用 `group.order` 后，第二个全新 V3 代理从零完成同一任务，独立评审为 complete。最终哈希同规格复验为 **12/12 acceptance、26/26 replay**，但不冒充第三次 fresh-Agent 试验。最小示例在最终哈希上完成 profile/plan/render/audit/repeat/replay，**3/3 acceptance、20/20** 文件一致。证据位于 `validation/v3/cold-start/independent-review/`、`release-final-cold/` 和 `release-final-smoke/`。
 - **范围限制：** 上述验证覆盖当前 Windows、Python/NumPy/Matplotlib/Pillow 与字体环境。机械 acceptance 不等于任意自然语言完整转写；统计与视觉检查不证明实验/因果有效性、完整 WCAG/CVD、所有 PDF 查看器或未指定期刊合规。跨平台路径检查也未认证所有短文件名、Unicode 规范化、链接或并发别名，终态回滚不覆盖硬断电和强杀。
 
-**V2 官方 79.3333/100 仅为历史基准；V3 的公开 commit 与正式提交状态以项目执行记录为准。当前没有 V3 官方分数或官方提分预测。** 完整验证汇总见项目 `V3_VALIDATION.md`；八文件本地冻结候选保持不变。
+**V3 官方提交状态：**依据 `execution/submission-summary-v3.json`，V3 已公开发布，公开 commit 为 `3f7e2538`（完整哈希 `3f7e2538f61f9a12d043cb3a2ea20215a99c75b9`）；正式 Attempt **172177** 已最终评分，官方成绩 **80.3333/100**，`score_is_final=true`。V2 官方 **79.3333/100** 与 V3 官方 **80.3333/100** 均为各自历史事实。上述本地验证和官方回执都不是 V4 验证、发布、提交或提分证据；V4 仍未公开发布、未正式提交，也没有官方分数。V3 本地验证完整汇总见项目 `V3_VALIDATION.md` 与本地冻结记录。
+
+## 维护状态与支持边界
+
+- **真实状态：**当前 V4 是已完成本地最终验证、尚未公开发布或正式提交的候选。代码修复、统计、布局、复杂度和复跑结论均绑定`ba456b2c…d0d`及`validation/v4/`证据；文档回读没有被用来代替代码验证。V1/V2/V3历史记录继续按各自版本和环境解释，不改写为V4结果。
+- **维护与问题记录：**当前没有另行指定的维护者、官方支持渠道或 issue 回复时限承诺，也不虚构 issue 处理记录。可在项目本地变更/验证记录中留下问题，提供实际 `case_id`、输入与版本、FigureSpec、所执行命令、原始日志、result/validation、预期与实际情况，并把材料缺失、无法判断和运行失败分别标明；是否及何时处理不作未兑现的承诺。
+- **支持范围：**内置支持实际 CSV、无表头文本、只读 SQLite，以及文档列出的 scatter/line/bar/histogram/boxplot/Pearson heatmap 和受限 acceptance/output-contract 功能。其他论文、PDF、Office、数据库或统计方法只有在实际任务要求且运行时确有可记录工具与科学依据时才处理，否则交付诚实 partial/blocker；不承诺任意自然语言完整理解、任意数据规模下的 900 秒完成、实验设计、统计创新、论文写作、因果认证、完整 WCAG/CVD 或未指定期刊合规。
+- **本轮边界：**维护说明以实际文件和可复现证据为准，不把本地代理案例、V2/V3官方历史分数或单次性能探针冒充V4官方对照。公开要求复核只读取了官方公开API；渲染和测试未使用网络或安装依赖。V4尚未公开发布或创建正式Attempt，不作官方效果或提分声明。

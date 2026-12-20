@@ -503,6 +503,34 @@ def _validate_sql(query: Any) -> str:
     return text
 
 
+def _exact_integer(value: Any) -> int | None:
+    """Return an integer without a binary-float round trip when one is explicit."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+        try:
+            return int(value.strip())
+        except ValueError:
+            # Python's configurable decimal digit limit rejects otherwise valid
+            # integer strings.  Leave the process-wide limit untouched and let
+            # profiling apply the historical float/nonfinite fallback instead.
+            return None
+    return None
+
+
+def _profile_extreme(value: int | float) -> int | float:
+    """Keep legacy floats for exactly representable integers, not rounded big ints."""
+    if not isinstance(value, int):
+        return value
+    try:
+        legacy = float(value)
+    except OverflowError:
+        return value
+    return legacy if math.isfinite(legacy) and legacy == value else value
+
+
 def _column_profile(rows: list[Row], columns: list[str]) -> list[dict[str, Any]]:
     profile: list[dict[str, Any]] = []
     for column in columns:
@@ -510,7 +538,7 @@ def _column_profile(rows: list[Row], columns: list[str]) -> list[dict[str, Any]]
         finite_numeric = 0
         nonfinite_numeric = 0
         distinct: set[str] = set()
-        numeric_values: list[float] = []
+        numeric_values: list[int | float] = []
         for row in rows:
             value = row.values.get(column)
             if value is None:
@@ -520,6 +548,11 @@ def _column_profile(rows: list[Row], columns: list[str]) -> list[dict[str, Any]]
                 distinct.add(json.dumps(_json_scalar(value), ensure_ascii=False, sort_keys=True, allow_nan=False))
             except (TypeError, ValueError):
                 distinct.add(repr(value))
+            exact_integer = _exact_integer(value)
+            if exact_integer is not None:
+                finite_numeric += 1
+                numeric_values.append(exact_integer)
+                continue
             try:
                 if isinstance(value, bool) or isinstance(value, bytes):
                     continue
@@ -540,8 +573,8 @@ def _column_profile(rows: list[Row], columns: list[str]) -> list[dict[str, Any]]
             "distinct_count_including_missing": len(distinct) + (1 if missing else 0),
         }
         if numeric_values:
-            item["numeric_min"] = min(numeric_values)
-            item["numeric_max"] = max(numeric_values)
+            item["numeric_min"] = _profile_extreme(min(numeric_values))
+            item["numeric_max"] = _profile_extreme(max(numeric_values))
         profile.append(item)
     return profile
 
@@ -584,18 +617,31 @@ def _read_csv_source(case_path: Path, source_id: str, adapter: dict[str, Any]) -
                     raise VizError("SOURCE_COLUMNS", f"Source {source_id} has empty or duplicate header fields")
                 if declared_columns is not None and list(declared_columns) != columns:
                     raise VizError("SOURCE_COLUMNS", f"Declared columns do not exactly match the header for source {source_id}")
-                first_line = 2
             else:
                 width = len(first)
                 columns = list(declared_columns) if declared_columns is not None else [f"column_{i + 1}" for i in range(width)]
                 if len(columns) != width:
                     raise VizError("SOURCE_COLUMNS", f"Column-name count does not match the first row for source {source_id}")
-                first_line = 1
-                reader = iter([first] + list(reader))
-            for index, raw_row in enumerate(reader, start=1):
+            pending = None if has_header else first
+            previous_end_line = reader.line_num
+            index = 0
+            while True:
+                # csv.reader.line_num is the physical line just consumed.  The
+                # next record therefore starts at the prior end + 1, even when
+                # a quoted field spans multiple physical lines.
+                file_line = 1 if pending is not None else previous_end_line + 1
+                if pending is not None:
+                    raw_row = pending
+                    pending = None
+                else:
+                    try:
+                        raw_row = next(reader)
+                    except StopIteration:
+                        break
+                previous_end_line = reader.line_num
+                index += 1
                 if len(raw_row) != len(columns):
                     raise VizError("SOURCE_ROW_WIDTH", f"Source {source_id} data row {index} has {len(raw_row)} fields; expected {len(columns)}")
-                file_line = first_line + index - 1
                 values = {
                     column: (None if raw in missing else raw)
                     for column, raw in zip(columns, raw_row)
@@ -831,11 +877,19 @@ def _filter_value(raw: Any, target: Any, op: str) -> bool:
         if op == "ne":
             return not (raw is None and target is None)
         return False
+    exact_left = _exact_integer(raw)
+    exact_right = _exact_integer(target)
     numeric_target = isinstance(target, (int, float)) and not isinstance(target, bool)
-    if numeric_target:
+    if exact_left is not None and exact_right is not None:
+        # JSON integers and integer-form source text stay arbitrary precision;
+        # in particular, adjacent integers above 2**53 must not coalesce.
+        left, right = exact_left, exact_right
+    elif numeric_target:
         try:
-            left = _numeric(raw)
-            right = _numeric(target)
+            # Python's int/float comparison is exact; coercing both operands to
+            # float would reintroduce the same >2**53 merge for mixed targets.
+            left = exact_left if exact_left is not None else _numeric(raw)
+            right = exact_right if exact_right is not None else _numeric(target)
         except ValueError:
             return False
     else:
@@ -1029,14 +1083,86 @@ def _exclude_categorical(
     return valid, excluded
 
 
-def _group_names(rows: list[Row], group: dict[str, str] | None) -> list[str]:
+def _category_key(value: Any) -> tuple[str, str]:
+    """Type-faithful identity for values returned by the supported adapters."""
+    if value is None:
+        return "NULL", ""
+    if isinstance(value, bool):
+        return "BOOLEAN", str(value)
+    if isinstance(value, (int, np.integer)):
+        return "INTEGER", str(int(value))
+    if isinstance(value, (float, np.floating)):
+        return "REAL", repr(float(value))
+    if isinstance(value, str):
+        return "TEXT", value
+    if isinstance(value, bytes):
+        return "BLOB", value.hex()
+    if isinstance(value, (_datetime.date, _datetime.datetime)):
+        return type(value).__name__.upper(), value.isoformat()
+    return f"{type(value).__module__}.{type(value).__qualname__}", repr(value)
+
+
+def _category_labels(rows: list[Row], column: str) -> dict[tuple[str, str], str]:
+    """Preserve legacy labels unless distinct typed values would share one.
+
+    The public name is only a label; all grouping decisions use the typed key.
+    A deterministic type suffix is added solely to members of an actual legacy
+    spelling collision.  Reserved legacy labels and a stable digest fallback
+    prevent a user category from impersonating one of those suffixes.
+    """
+    values: dict[tuple[str, str], Any] = {}
+    for row in rows:
+        value = row.values[column]
+        values.setdefault(_category_key(value), value)
+    by_legacy: dict[str, list[tuple[str, str]]] = {}
+    for key, value in values.items():
+        by_legacy.setdefault(str(value), []).append(key)
+
+    labels: dict[tuple[str, str], str] = {}
+    reserved = {legacy for legacy, keys in by_legacy.items() if len(keys) == 1}
+    for legacy, keys in by_legacy.items():
+        if len(keys) == 1:
+            labels[keys[0]] = legacy
+    used = set(reserved)
+    for legacy in sorted(legacy for legacy, keys in by_legacy.items() if len(keys) > 1):
+        for key in sorted(by_legacy[legacy]):
+            type_label = key[0]
+            candidate = f"{legacy} [{type_label}]"
+            if candidate in used:
+                identity = (key[0] + "\0" + key[1]).encode("utf-8", "surrogatepass")
+                digest = hashlib.sha256(identity).hexdigest()[:12]
+                candidate = f"{legacy} [{type_label}; id={digest}]"
+            root = candidate
+            suffix = 2
+            while candidate in used:
+                candidate = f"{root} [{suffix}]"
+                suffix += 1
+            labels[key] = candidate
+            used.add(candidate)
+    return labels
+
+
+def _group_names(
+    rows: list[Row],
+    group: dict[str, str] | None,
+    labels: dict[tuple[str, str], str] | None = None,
+) -> list[str]:
     if group is None:
         return ["__all__"]
-    return sorted({str(row.values[group["column"]]) for row in rows})
+    label_map = _category_labels(rows, group["column"]) if labels is None else labels
+    observed = {_category_key(row.values[group["column"]]) for row in rows}
+    return sorted(label_map[key] for key in observed)
 
 
-def _group_name(row: Row, group: dict[str, str] | None) -> str:
-    return "__all__" if group is None else str(row.values[group["column"]])
+def _group_name(
+    row: Row,
+    group: dict[str, str] | None,
+    labels: dict[tuple[str, str], str] | None = None,
+) -> str:
+    if group is None:
+        return "__all__"
+    label_map = _category_labels([row], group["column"]) if labels is None else labels
+    return label_map[_category_key(row.values[group["column"]])]
 
 
 def _parse_iso(value: Any) -> _datetime.datetime:
@@ -1391,10 +1517,14 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
             if not valid:
                 raise VizError("NO_DATA", f"Figure {figure_id} has no valid rows after declared x parsing")
             if x_type == "category":
-                categories = list(dict.fromkeys(str(row.values.get(x["column"])) for row in valid))
+                x_category_labels = _category_labels(valid, x["column"])
+                categories = list(dict.fromkeys(
+                    x_category_labels[_category_key(row.values.get(x["column"]))]
+                    for row in valid
+                ))
                 category_position = {name: float(position) for position, name in enumerate(categories)}
                 x_raw_to_plotted = {
-                    row.row_id: category_position[str(row.values.get(x["column"]))]
+                    row.row_id: category_position[x_category_labels[_category_key(row.values.get(x["column"]))]]
                     for row in valid
                 }
         if not valid:
@@ -1404,7 +1534,8 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
             raise VizError("SPEC_FIELD", f"figures.{figure_id}.sort_x must be boolean")
         if sort_x:
             valid = sorted(valid, key=lambda row: (x_raw_to_plotted[row.row_id], row.row_id))
-        names = _ordered_categories(_group_names(valid, group), group, figure_id, "group")
+        group_labels = _category_labels(valid, group["column"]) if group else None
+        names = _ordered_categories(_group_names(valid, group, group_labels), group, figure_id, "group")
         if group:
             _validate_category_budget(prepared["figure_id"], prepared["export"], names, "group encoding")
         # Grouping state comes from the mapping, never from a user-representable
@@ -1416,12 +1547,15 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
         )
         if not grouped:
             styles = {"__all__": {"color": PALETTE[0], "marker": MARKERS[0], "linestyle": LINESTYLES[0]}}
-        categories = list(dict.fromkeys(str(row.values.get(x["column"])) for row in valid)) if kind == "line" and x_type == "category" else []
+        categories = list(dict.fromkeys(
+            x_category_labels[_category_key(row.values.get(x["column"]))]
+            for row in valid
+        )) if kind == "line" and x_type == "category" else []
         if kind == "line" and x_type == "category":
             _validate_category_budget(figure_id, prepared["export"], categories, "categorical x encoding")
         points: list[dict[str, Any]] = []
         for point_index, row in enumerate(valid, start=1):
-            name = _group_name(row, group)
+            name = _group_name(row, group, group_labels)
             plotted_y = numeric[row.row_id][y["column"]]
             point = {
                 "element_id": f"point-{point_index:06d}",
@@ -1504,8 +1638,9 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
             # categorical value column and never coerces that column to numeric.
             valid, invalid_exclusions = _exclude_categorical(filtered, [value["column"]], figure_id, allow_exclude)
             numeric = {}
+        category_labels = _category_labels(valid, category["column"])
         categories = _ordered_categories(
-            sorted({str(row.values[category["column"]]) for row in valid}),
+            _group_names(valid, category, category_labels),
             category,
             figure_id,
             "category",
@@ -1515,14 +1650,34 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
         _validate_category_budget(figure_id, prepared["export"], categories, "bar categories")
         bars: list[dict[str, Any]] = []
         for index, name in enumerate(categories):
-            members = [row for row in valid if str(row.values[category["column"]]) == name]
-            array = np.asarray([numeric[row.row_id][value["column"]] for row in members], dtype=float) if stat == "mean" else np.asarray([], dtype=float)
+            members = [row for row in valid if _group_name(row, category, category_labels) == name]
+            member_values = [numeric[row.row_id][value["column"]] for row in members] if stat == "mean" else []
             n = len(members)
-            aggregate = float(np.mean(array)) if stat == "mean" else n
+            aggregate = float(math.fsum(member_values) / n) if stat == "mean" else n
             sd: float | None = None
             se: float | None = None
             if stat == "mean" and n > ddof:
-                sd = float(np.std(array, ddof=ddof))
+                # Shift by the first finite observation before summing squared
+                # deviations.  Unlike np.std, this does not subtract an already
+                # rounded mean from large-offset, small-variance samples.
+                finite_values = [float(value) for value in member_values if math.isfinite(value)]
+                center = finite_values[0]
+                deviation_sum = math.fsum(value - center for value in finite_values)
+                deviation_sumsq = math.fsum((value - center) ** 2 for value in finite_values)
+                # variance = (sumsq - sum*sum/n) / (n-ddof).  Evaluate the
+                # algebraically identical common-denominator form so the
+                # quotient rounding in sum*sum/n cannot move SD/SE by an ulp.
+                variance_numerator = deviation_sumsq * n - deviation_sum * deviation_sum
+                variance_denominator = n * (n - ddof)
+                if variance_numerator < 0.0:
+                    # Cauchy makes the exact numerator nonnegative.  Clamp only
+                    # a few ulps of subtraction roundoff, never a material
+                    # negative value that would indicate a numerical failure.
+                    roundoff_bound = 8.0 * math.ulp(max(deviation_sumsq * n, deviation_sum * deviation_sum))
+                    if variance_numerator < -roundoff_bound:
+                        raise VizError("STAT_NUMERIC", f"Bar group {name!r} in {figure_id} has an invalid negative variance numerator")
+                    variance_numerator = 0.0
+                sd = math.sqrt(variance_numerator / variance_denominator)
                 se = float(sd / math.sqrt(n))
             if stat == "mean" and error_kind in {"sd", "se"} and sd is None:
                 raise VizError("SAMPLE_TOO_SMALL", f"Bar group {name!r} in {figure_id} has n={n}; ddof={ddof} error is undefined")
@@ -1697,7 +1852,8 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
         if not isinstance(method, str) or not method:
             raise VizError("PERCENTILE_METHOD", f"Boxplot {figure_id} percentile_method must be a nonempty string")
         whisker = _finite_number(figure.get("whisker_iqr_multiplier", 1.5), f"figures.{figure_id}.whisker_iqr_multiplier", 0)
-        names = _ordered_categories(_group_names(valid, group), group, figure_id, "group")
+        group_labels = _category_labels(valid, group["column"]) if group else None
+        names = _ordered_categories(_group_names(valid, group, group_labels), group, figure_id, "group")
         if group:
             _validate_category_budget(prepared["figure_id"], prepared["export"], names, "group encoding")
         # Grouping state comes from the mapping, never from a user-representable
@@ -1712,7 +1868,7 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
         boxes: list[dict[str, Any]] = []
         elements: list[dict[str, Any]] = []
         for index, name in enumerate(names):
-            members = [row for row in valid if _group_name(row, group) == name]
+            members = [row for row in valid if _group_name(row, group, group_labels) == name]
             array = np.asarray([numeric[row.row_id][value["column"]] for row in members], dtype=float)
             if not array.size:
                 raise VizError("NO_DATA", f"Boxplot group {name!r} in {figure_id} is empty")
@@ -1727,7 +1883,8 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
                 raise VizError("INTERNAL_STAT", f"Boxplot {figure_id} has no non-outlier whisker observations")
             whislo = min(numeric[row.row_id][value["column"]] for row in non_outliers)
             whishi = max(numeric[row.row_id][value["column"]] for row in non_outliers)
-            outliers = [row for row in members if row not in non_outliers]
+            non_outlier_row_ids = {row.row_id for row in non_outliers}
+            outliers = [row for row in members if row.row_id not in non_outlier_row_ids]
             box = {
                 "element_id": f"box-{index + 1:06d}",
                 "element_type": "box_summary",
@@ -1843,6 +2000,7 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
     for i, left in enumerate(columns):
         for j, right in enumerate(columns):
             pair_rows = [row for row in valid if math.isfinite(numeric[row.row_id][left]) and math.isfinite(numeric[row.row_id][right])]
+            pair_row_ids = {row.row_id for row in pair_rows}
             n = len(pair_rows)
             if n < 2:
                 raise VizError("SAMPLE_TOO_SMALL", f"Heatmap pair {left!r}/{right!r} has fewer than two paired rows")
@@ -1892,7 +2050,7 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
                     "r": r,
                     "n": n,
                     "source_row_ids": [row.row_id for row in pair_rows],
-                    "pairwise_excluded_row_ids": [row.row_id for row in valid if row not in pair_rows],
+                    "pairwise_excluded_row_ids": [row.row_id for row in valid if row.row_id not in pair_row_ids],
                     "color_scale_min": -1.0,
                     "color_scale_max": 1.0,
                     **_heatmap_annotation_style(r),
@@ -2548,6 +2706,243 @@ def _heatmap_tick_overlap_evidence(ax: Any) -> dict[str, Any]:
     return result
 
 
+def _text_collision(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any] | None:
+    """Return a display-bbox intersection record only for real positive area."""
+    left_box = left["bbox_display_px"]
+    right_box = right["bbox_display_px"]
+    width = max(0.0, min(left_box[2], right_box[2]) - max(left_box[0], right_box[0]))
+    height = max(0.0, min(left_box[3], right_box[3]) - max(left_box[1], right_box[1]))
+    area = width * height
+    if area <= 0:
+        return None
+    return {
+        "indices": [left["index"], right["index"]],
+        "texts": [left["text"], right["text"]],
+        "boxes_display_px": [left_box, right_box],
+        "intersection_width_px": width,
+        "intersection_height_px": height,
+        "area_px2": area,
+    }
+
+
+def _categorical_tick_overlap_evidence(fig: Any, ax: Any, prepared: dict[str, Any]) -> dict[str, Any] | None:
+    """Measure final adjacent x-tick bboxes on supported ordinary category axes."""
+    supported = prepared["kind"] in {"bar", "boxplot"} or (
+        prepared["kind"] == "line" and prepared.get("x_type") == "category"
+    )
+    if not supported:
+        return None
+    renderer = fig.canvas.get_renderer()
+    lower, upper = sorted(float(value) for value in ax.xaxis.get_view_interval())
+    records = []
+    for index, tick in enumerate(ax.xaxis.get_major_ticks()):
+        label = tick.label1
+        location = float(tick.get_loc())
+        if not tick.get_visible() or not label.get_visible() or not label.get_text().strip():
+            continue
+        if not lower <= location <= upper:
+            continue
+        center_x = float(ax.transData.transform((location, 0.0))[0])
+        records.append({
+            "index": index,
+            "location": location,
+            "center_x_display_px": center_x,
+            "text": label.get_text(),
+            "bbox_display_px": _bbox_extents(label.get_window_extent(renderer)),
+            "font_size_pt": float(label.get_fontsize()),
+            "_tick": tick,
+            "_artist": label,
+        })
+    collisions = []
+    for left, right in zip(records[:-1], records[1:]):
+        collision = _text_collision(left, right)
+        if collision is not None:
+            collisions.append(collision)
+    return {"label_count": len(records), "collision_count": len(collisions), "collisions": collisions, "labels": records}
+
+
+def _bar_n_label_overlap_evidence(fig: Any, ax: Any, prepared: dict[str, Any]) -> dict[str, Any] | None:
+    """Measure every bar-n text pair while retaining its declared bar identity."""
+    if prepared["kind"] != "bar" or not prepared.get("show_n"):
+        return None
+    annotations = prepared["plot_data"].get("n_annotations", [])
+    artists = list(ax.texts)
+    renderer = fig.canvas.get_renderer()
+    records = []
+    mapping_valid = len(annotations) == len(artists)
+    for index, (annotation, artist) in enumerate(zip(annotations, artists)):
+        x, y = (float(value) for value in artist.get_position())
+        mapping_valid = mapping_valid and (
+            artist.get_text() == annotation["text"]
+            and x == float(annotation["x"])
+            and math.isfinite(y)
+        )
+        if not artist.get_visible() or not artist.get_text().strip():
+            continue
+        records.append({
+            "index": index,
+            "bar_element_id": annotation["bar_element_id"],
+            "category": annotation["category"],
+            "text": artist.get_text(),
+            "position_data": [x, y],
+            "horizontal_alignment": artist.get_horizontalalignment(),
+            "vertical_alignment": artist.get_verticalalignment(),
+            "bbox_display_px": _bbox_extents(artist.get_window_extent(renderer)),
+            "font_size_pt": float(artist.get_fontsize()),
+            "_artist": artist,
+        })
+    collisions = []
+    for left_index, left in enumerate(records):
+        for right in records[left_index + 1:]:
+            collision = _text_collision(left, right)
+            if collision is not None:
+                collision["bar_element_ids"] = [left["bar_element_id"], right["bar_element_id"]]
+                collisions.append(collision)
+    return {
+        "annotation_count": len(records),
+        "mapping_valid": mapping_valid,
+        "collision_count": len(collisions),
+        "collisions": collisions,
+        "annotations": records,
+    }
+
+
+def _public_collision_evidence(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Drop private artist handles before storing collision measurements."""
+    if value is None:
+        return None
+
+    def clean(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {key: clean(child) for key, child in item.items() if not key.startswith("_")}
+        if isinstance(item, list):
+            return [clean(child) for child in item]
+        return item
+
+    return clean(value)
+
+
+def _wrap_categorical_ticks(fig: Any, ax: Any, prepared: dict[str, Any], evidence: dict[str, Any]) -> list[dict[str, Any]]:
+    """Apply one lossless measured wrapping plan to labels in actual collisions."""
+    labels = evidence["labels"]
+    involved = {index for collision in evidence["collisions"] for index in collision["indices"]}
+    original = [item["text"] for item in labels]
+    wrapped = list(original)
+    records = []
+    for position, item in enumerate(labels):
+        if item["index"] not in involved:
+            continue
+        neighbor_distances = []
+        if position:
+            neighbor_distances.append(item["center_x_display_px"] - labels[position - 1]["center_x_display_px"])
+        if position + 1 < len(labels):
+            neighbor_distances.append(labels[position + 1]["center_x_display_px"] - item["center_x_display_px"])
+        positive = [float(value) for value in neighbor_distances if value > 0 and math.isfinite(value)]
+        budget = min(positive) * 0.90 if positive else 0.0
+        record = _wrap_artist_to_width(
+            fig,
+            item["_artist"],
+            budget,
+            f"ordinary-x-tick-{item['index']}",
+            item["text"],
+        )
+        record["adjacent_center_budget_px"] = budget
+        records.append(record)
+        wrapped[position] = record["wrapped_text"]
+    if any("".join(after.split()) != "".join(before.split()) for before, after in zip(original, wrapped)):
+        raise VizError("LAYOUT_TEXT_CHANGED", "Ordinary categorical tick wrapping changed non-whitespace text")
+    # FixedFormatter must own the wrapped values; changing Text alone is undone
+    # by the next constrained-layout draw.  Locations and sequence stay exact.
+    ax.set_xticks([item["location"] for item in labels], wrapped)
+    fig.canvas.draw()
+    return records
+
+
+def _stagger_bar_n_labels(fig: Any, ax: Any, prepared: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
+    """Move alternate n labels one measured line outward and reserve y range.
+
+    The analytical data-space shift compensates for the simultaneous y-limit
+    expansion, so the final display-space row separation is the measured text
+    height plus clearance rather than an approximate data-space nudge.
+    """
+    if not evidence["mapping_valid"]:
+        raise VizError("LAYOUT_N_LABEL_COLLISION", "Bar n-label artists no longer match their declared bars")
+    ordered = sorted(evidence["annotations"], key=lambda item: (item["position_data"][0], item["index"]))
+    if len(ordered) < 2:
+        raise VizError("LAYOUT_N_LABEL_COLLISION", "A single bar n label cannot be repaired by two-row staggering")
+    if any(item["vertical_alignment"] not in {"bottom", "top"} for item in ordered):
+        raise VizError("LAYOUT_N_LABEL_COLLISION", "Bar n labels have an unsupported vertical anchor")
+    # Positive and negative labels live on different sides of the baseline.
+    # Alternate ranks independently within each vertical-anchor direction;
+    # global x parity would leave every same-sign label on the same row.
+    row_by_index: dict[int, int] = {}
+    for vertical_alignment in ("bottom", "top"):
+        direction_ordered = sorted(
+            (item for item in ordered if item["vertical_alignment"] == vertical_alignment),
+            key=lambda item: (item["position_data"][0], item["index"]),
+        )
+        for rank, item in enumerate(direction_ordered):
+            row_by_index[item["index"]] = rank % 2
+    max_height = max(item["bbox_display_px"][3] - item["bbox_display_px"][1] for item in ordered)
+    clearance_px = max(2.0, max_height * 0.10)
+    row_shift_px = max_height + clearance_px
+    lower, upper = (float(value) for value in ax.get_ylim())
+    span = upper - lower
+    axes_height = float(ax.bbox.height)
+    shifted = [item for item in ordered if row_by_index[item["index"]] == 1]
+    positive = any(item["vertical_alignment"] == "bottom" for item in shifted)
+    negative = any(item["vertical_alignment"] == "top" for item in shifted)
+    expanded_sides = int(positive) + int(negative)
+    denominator = axes_height - expanded_sides * row_shift_px
+    if not all(math.isfinite(value) for value in (span, axes_height, denominator)) or not (
+        span > 0 and axes_height > 0 and denominator > 1.0
+    ):
+        raise VizError("LAYOUT_N_LABEL_COLLISION", "Bar axes are too small for two measured n-label rows")
+    shift_data = row_shift_px * span / denominator
+    new_lower = lower - shift_data if negative else lower
+    new_upper = upper + shift_data if positive else upper
+    placements = []
+    for item in ordered:
+        artist = item["_artist"]
+        x, y = item["position_data"]
+        row = row_by_index[item["index"]]
+        direction = 1.0 if item["vertical_alignment"] == "bottom" else -1.0
+        new_y = y + direction * shift_data if row else y
+        if row:
+            # Moving farther above a positive error/bar end, or farther below a
+            # negative one, preserves the declared n-position semantics.
+            artist.set_position((x, new_y))
+        placements.append({
+            "index": item["index"],
+            "bar_element_id": item["bar_element_id"],
+            "category": item["category"],
+            "text": item["text"],
+            "row": row,
+            "direction": "outward_positive" if direction > 0 else "outward_negative",
+            "original_position_data": [x, y],
+            "new_position_data": [x, new_y],
+        })
+    ax.set_ylim(new_lower, new_upper)
+    fig.canvas.draw()
+    return {
+        "strategy": "alternate labels independently in x order for each vertical-anchor direction; only each direction's second row moves one measured text height plus clearance outward",
+        "maximum_text_height_px": max_height,
+        "row_clearance_px": clearance_px,
+        "requested_row_shift_px": row_shift_px,
+        "data_shift_per_expanded_side": shift_data,
+        "original_y_limits": [lower, upper],
+        "new_y_limits": [new_lower, new_upper],
+        "placements": placements,
+    }
+
+
+def _ordinary_collision_error(prepared: dict[str, Any], recovery: dict[str, Any], detail: str) -> VizError:
+    tick_count = (recovery["initial"]["categorical_ticks"] or {}).get("collision_count", 0)
+    if tick_count:
+        return VizError("LAYOUT_TICK_COLLISION", f"Figure {prepared['figure_id']} categorical tick labels remain unfittable after one measured rearrangement: {detail}")
+    return VizError("LAYOUT_N_LABEL_COLLISION", f"Figure {prepared['figure_id']} bar n labels remain unfittable after one measured rearrangement: {detail}")
+
+
 def _heatmap_annotation_evidence(ax: Any, artists: list[Any]) -> dict[str, Any]:
     """Verify that every cell annotation stays inside its own data cell."""
     renderer = ax.figure.canvas.get_renderer()
@@ -2720,6 +3115,7 @@ def _finalize_layout(
     total_iterations = 0
     initial_clipped_text: list[dict[str, Any]] | None = None
     snapshot = None
+    ordinary_recovery: dict[str, Any] | None = None
     needs_legend = prepared["kind"] in {"scatter", "line"} and bool(prepared["group"])
     wide_heatmap_wrapping = heatmap_recovery
     for _ in range(3):
@@ -2737,6 +3133,8 @@ def _finalize_layout(
                 and not wide_heatmap_wrapping
             ):
                 raise _HeatmapRecoveryRequested(prepared["figure_id"]) from exc
+            if ordinary_recovery is not None and exc.code == "LAYOUT_CLIPPED":
+                raise _ordinary_collision_error(prepared, ordinary_recovery, exc.message) from exc
             raise
         if initial_clipped_text is None:
             initial_clipped_text = text_layout["initial_clipped_text"]
@@ -2748,6 +3146,9 @@ def _finalize_layout(
         if not snapshot["clipped_count"]:
             is_heatmap = prepared["kind"] == "heatmap"
             tick_overlap = _heatmap_tick_overlap_evidence(ax) if is_heatmap else None
+            cell_annotations = _heatmap_annotation_evidence(ax, data_artists) if is_heatmap else None
+            categorical_ticks = None if is_heatmap else _categorical_tick_overlap_evidence(fig, ax, prepared)
+            bar_n_labels = None if is_heatmap else _bar_n_label_overlap_evidence(fig, ax, prepared)
             if tick_overlap and tick_overlap["collision_count"]:
                 # The historical first pass is retained byte-for-byte when it
                 # has no collision.  A real collision must not activate the
@@ -2765,10 +3166,57 @@ def _finalize_layout(
                     "LAYOUT_TICK_COLLISION",
                     f"Figure {prepared['figure_id']} wrapped heatmap tick labels still overlap: {tick_overlap}",
                 )
-            cell_annotations = _heatmap_annotation_evidence(ax, data_artists) if is_heatmap else None
             if cell_annotations and cell_annotations["overflow_count"]:
                 examples = "; ".join(f"{item['text']!r}: {item['overflow_px']}" for item in cell_annotations["overflow"][:3])
                 raise VizError("LAYOUT_CELL_TEXT_OVERFLOW", f"Figure {prepared['figure_id']} cell annotations exceed their cells at the unchanged font size: {examples}")
+
+            ordinary_collision = bool(
+                (categorical_ticks and categorical_ticks["collision_count"])
+                or (bar_n_labels and bar_n_labels["collision_count"])
+            )
+            if ordinary_collision and ordinary_recovery is not None:
+                raise _ordinary_collision_error(
+                    prepared,
+                    ordinary_recovery,
+                    str({
+                        "categorical_ticks": _public_collision_evidence(categorical_ticks),
+                        "bar_n_labels": _public_collision_evidence(bar_n_labels),
+                    }),
+                )
+            if ordinary_collision:
+                # This is the sole ordinary-chart rearrangement.  It is entered
+                # only after the final constrained-layout display bboxes above
+                # prove an actual collision; a second residual collision blocks.
+                ordinary_recovery = {
+                    "initial": {
+                        "categorical_ticks": categorical_ticks,
+                        "bar_n_labels": bar_n_labels,
+                    },
+                    "tick_wrapping": [],
+                    "n_staggering": None,
+                }
+                try:
+                    if categorical_ticks and categorical_ticks["collision_count"]:
+                        ordinary_recovery["tick_wrapping"] = _wrap_categorical_ticks(
+                            fig, ax, prepared, categorical_ticks
+                        )
+                    if bar_n_labels and bar_n_labels["collision_count"]:
+                        # Tick wrapping can change axes height.  Re-measure the
+                        # unchanged n artists before calculating their one exact
+                        # two-row shift, without changing their text or order.
+                        current_n = _bar_n_label_overlap_evidence(fig, ax, prepared)
+                        ordinary_recovery["n_staggering"] = _stagger_bar_n_labels(
+                            fig, ax, prepared, current_n
+                        )
+                except VizError as exc:
+                    raise _ordinary_collision_error(prepared, ordinary_recovery, exc.message) from exc
+                continue
+            if ordinary_recovery is not None:
+                ordinary_recovery["final"] = {
+                    "categorical_ticks": _public_collision_evidence(categorical_ticks),
+                    "bar_n_labels": _public_collision_evidence(bar_n_labels),
+                }
+
             legend = getattr(fig, "_layout_lab_active_legend", None) or ax.get_legend()
             if legend is not None:
                 legend_bbox = legend.get_window_extent(fig.canvas.get_renderer())
@@ -2781,7 +3229,7 @@ def _finalize_layout(
                 ):
                     raise VizError("LAYOUT_CLIPPED", f"Figure {prepared['figure_id']} legend extends outside the fixed canvas")
             font_sizes = sorted({float(item.get_fontsize()) for item in fig.findobj(match=mtext.Text) if item.get_visible() and item.get_text().strip()})
-            return {
+            result = {
                 "layout_iterations": total_iterations,
                 "layout_rect": list(rect),
                 "initial_clipped_text": initial_clipped_text,
@@ -2794,8 +3242,13 @@ def _finalize_layout(
                 "minimum_observed_font_pt": min(font_sizes) if font_sizes else None,
                 "text_bounds": snapshot,
             }
+            if ordinary_recovery is not None:
+                result["ordinary_layout_recovery"] = _public_collision_evidence(ordinary_recovery)
+            return result
     assert snapshot is not None
     examples = "; ".join(item["text"] for item in snapshot["clipped_text"][:3])
+    if ordinary_recovery is not None:
+        raise _ordinary_collision_error(prepared, ordinary_recovery, f"text remains clipped: {examples}")
     raise VizError("LAYOUT_CLIPPED", f"Figure {prepared['figure_id']} layout still clips text after legend placement: {examples}")
 
 
@@ -4336,7 +4789,7 @@ def _render(case_path: Path, spec_path: Path, output: Path) -> None:
             "status": "partial",
             "figures": result_figures,
             "deliverables": _deliverable_paths(prepared, tables, effective_required, schema),
-            "sources": [{key: value for key, value in source.items() if key not in {"profile", "query", "source_url"}} for source in sources_public],
+            "sources": [{key: value for key, value in source.items() if key != "profile"} for source in sources_public],
             "analysis": {
                 "figure_count": len(prepared),
                 "plot_data": "tables/plot-data.json",
