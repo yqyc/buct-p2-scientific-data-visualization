@@ -23,5 +23,105 @@
       "caption": "Six invented observations demonstrate the interface only; they are not scientific findings.",
       "export": {"formats": ["png", "svg", "pdf"], "width_in": 4.5, "height_in": 3.2, "dpi": 300, "min_font_pt": 7}
     }
-  ]
+  ],
+  "acceptance": {
+    "version": "scientific-viz-acceptance/v1",
+    "requirements": [
+      {
+        "id": "scatter-task-schema",
+        "source": {
+          "document": "../minimal-example.md#example-task",
+          "quote": "Create exactly one scatter plot titled 'Illustrative synthetic response by predictor' from all six synthetic observations in `data.csv`, with `predictor_mm` on x in mm, `response_mg` on y in mg, and grouping by `batch`. Show total `n=6` in the figure and export PNG, editable SVG and PDF at 4.5 × 3.2 inches and 300 dpi."
+        },
+        "kind": "json_schema",
+        "path": "code/figure_spec.json",
+        "pointer": "/figures",
+        "schema": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "prefixItems": [
+            {
+              "type": "object",
+              "required": ["figure_id", "kind", "source", "title", "x", "y", "group", "export"],
+              "properties": {
+                "figure_id": {"type": "string", "const": "response-by-predictor"},
+                "kind": {"type": "string", "const": "scatter"},
+                "source": {"type": "string", "const": "synthetic_measurements"},
+                "title": {"type": "string", "const": "Illustrative synthetic response by predictor"},
+                "x": {
+                  "type": "object",
+                  "required": ["column", "unit"],
+                  "properties": {
+                    "column": {"type": "string", "const": "predictor_mm"},
+                    "unit": {"type": "string", "const": "mm"}
+                  }
+                },
+                "y": {
+                  "type": "object",
+                  "required": ["column", "unit"],
+                  "properties": {
+                    "column": {"type": "string", "const": "response_mg"},
+                    "unit": {"type": "string", "const": "mg"}
+                  }
+                },
+                "group": {
+                  "type": "object",
+                  "required": ["column"],
+                  "properties": {
+                    "column": {"type": "string", "const": "batch"}
+                  }
+                },
+                "export": {
+                  "type": "object",
+                  "required": ["formats", "width_in", "height_in", "dpi"],
+                  "properties": {
+                    "formats": {
+                      "type": "array",
+                      "minItems": 3,
+                      "maxItems": 3,
+                      "prefixItems": [
+                        {"type": "string", "const": "png"},
+                        {"type": "string", "const": "svg"},
+                        {"type": "string", "const": "pdf"}
+                      ]
+                    },
+                    "width_in": {"type": "number", "const": 4.5},
+                    "height_in": {"type": "number", "const": 3.2},
+                    "dpi": {"type": "integer", "const": 300}
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "id": "all-six-observations",
+        "source": {
+          "document": "../minimal-example.md#example-task",
+          "quote": "Create exactly one scatter plot titled 'Illustrative synthetic response by predictor' from all six synthetic observations in `data.csv`, with `predictor_mm` on x in mm, `response_mg` on y in mg, and grouping by `batch`."
+        },
+        "kind": "json_schema",
+        "path": "tables/statistics.json",
+        "pointer": "/figures/response-by-predictor/point_count",
+        "schema": {"type": "integer", "const": 6}
+      },
+      {
+        "id": "visible-svg-labels",
+        "source": {
+          "document": "../minimal-example.md#example-task",
+          "quote": "Create exactly one scatter plot titled 'Illustrative synthetic response by predictor' from all six synthetic observations in `data.csv`, with `predictor_mm` on x in mm, `response_mg` on y in mg, and grouping by `batch`. Show total `n=6` in the figure and export PNG, editable SVG and PDF at 4.5 × 3.2 inches and 300 dpi."
+        },
+        "kind": "svg_text",
+        "path": "figures/response-by-predictor.svg",
+        "contains": [
+          "Illustrative synthetic response by predictor",
+          "Predictor (mm)",
+          "Response (mg)",
+          "n=6"
+        ]
+      }
+    ]
+  }
 }

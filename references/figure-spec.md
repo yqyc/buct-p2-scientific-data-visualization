@@ -1,6 +1,8 @@
-# FigureSpec and evidence contract
+# FigureSpec, task acceptance and evidence contract
 
-The renderer executes an explicit `figure_spec.json`; it does not infer a scientific question from a filename. Create the specification after reading the actual case, data dictionary, materials and output contract. The JSON below is an **illustrative Iris example**, not an organizer answer.
+The renderer executes an explicit `figure_spec.json`; it does not infer a scientific question from a filename or automatically understand arbitrary natural language. Create the specification after reading the actual case, task, data dictionary, materials and output contract. The JSON below is an **illustrative Iris example**, not an organizer answer. Its acceptance quotes refer to the illustrative task statement “Plot petal length against petal width by species, and show the axis labels Petal length (cm) and Petal width (cm).”
+
+A complete spec with `figures` must also contain top-level `acceptance`. The sources-only `profile` exception is described below.
 
 ```json
 {
@@ -30,24 +32,152 @@ The renderer executes an explicit `figure_spec.json`; it does not infer a scient
       "caption": "Each point is one flower; species are distinguished by color and marker shape.",
       "export": {"formats": ["png", "svg", "pdf"], "width_in": 4.5, "height_in": 3.2, "dpi": 300, "min_font_pt": 7}
     }
-  ]
+  ],
+  "acceptance": {
+    "version": "scientific-viz-acceptance/v1",
+    "requirements": [
+      {
+        "id": "petal-scatter-mapping",
+        "source": {
+          "document": "illustrative-task.md",
+          "quote": "Plot petal length against petal width by species"
+        },
+        "kind": "json_schema",
+        "path": "code/figure_spec.json",
+        "pointer": "/figures",
+        "schema": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "prefixItems": [
+            {
+              "type": "object",
+              "required": ["figure_id", "kind", "x", "y", "group"],
+              "properties": {
+                "figure_id": {"const": "petal-length-width"},
+                "kind": {"const": "scatter"},
+                "x": {"type": "object", "required": ["column"], "properties": {"column": {"const": "petal_length_cm"}}},
+                "y": {"type": "object", "required": ["column"], "properties": {"column": {"const": "petal_width_cm"}}},
+                "group": {"type": "object", "required": ["column"], "properties": {"column": {"const": "class"}}}
+              }
+            }
+          ]
+        }
+      },
+      {
+        "id": "petal-axis-text",
+        "source": {
+          "document": "illustrative-task.md",
+          "quote": "show the axis labels Petal length (cm) and Petal width (cm)"
+        },
+        "kind": "svg_text",
+        "path": "figures/petal-length-width.svg",
+        "contains": ["Petal length (cm)", "Petal width (cm)"]
+      }
+    ]
+  }
 }
 ```
 
+The illustrative task does not request a species display sequence, so this example deliberately omits `group.order`; the optional-order contract below is used only when an explicit order is scientifically or task justified.
+
 ## Read-only profile and plan
 
-Before defining figures, a specification may contain only `spec_version`, `case_id` and `sources`. Run `python <skill-dir>/scripts/scientific_viz.py profile --case <case.json> --spec <figure_spec.json>` to print a deterministic JSON source profile. It reuses the real CSV/SQLite loaders and exposes source IDs, case-relative paths, SHA256, row/column counts, column missing/non-finite/distinct counts and numeric ranges. It does not infer scientific semantics, choose a chart, create an output directory or write `result.json`.
+Before defining figures, a specification may contain only `spec_version`, `case_id` and `sources`. Run:
 
-With complete `figures`, run `python <skill-dir>/scripts/scientific_viz.py plan --case <case.json> --spec <figure_spec.json>`. The command executes the same source preparation, figure calculations, contract normalization and deliverable selector as render, without creating files. Its stdout includes:
+```bash
+python <skill-dir>/scripts/scientific_viz.py profile --case <case.json> --spec <figure_spec.json>
+```
+
+This **sources-only profile exception** requires neither `figures` nor `acceptance`. It reuses the real CSV/SQLite loaders and prints deterministic JSON containing source IDs, case-relative paths, SHA256, row/column counts, column missing/non-finite/distinct counts and numeric ranges. It does not infer scientific semantics, choose a chart, create an output directory or write `result.json`.
+
+With complete `figures` and `acceptance`, run:
+
+```bash
+python <skill-dir>/scripts/scientific_viz.py plan --case <case.json> --spec <figure_spec.json>
+```
+
+A legacy complete spec with figures but no acceptance fails `plan`, `render` and `audit` with `REQUIREMENTS_MISSING`; do not treat the sources-only exception as backward compatibility for complete specs.
+
+`plan` executes the same source preparation, figure calculations, contract normalization, effective-required-file projection and deliverable selector as render, without creating output files. Its stdout includes:
 
 - `render_ready` and `completion_blockers`;
 - each figure's ID, kind, source, filters, effective mapping and export defaults;
 - `render_generated`, `audit_generated`, `agent_required`, `predicted_deliverables` and `required_not_enumerated`;
-- `missing_result_values`, `result_value_errors` and checks deferred to render/audit/visual review.
+- `missing_result_values`, `result_value_errors` and checks deferred to render/audit/visual review;
+- `acceptance.status`, `acceptance.summary` and itemized `acceptance.results`.
 
-`agent_required` lists original `required_files` that neither render nor audit can create; these require genuine case-specific content, not placeholders. Unknown required result values and additional required files are completion blockers but do not prevent an honest provisional render. `plan` does not execute real exports, hash them, validate the fully generated result, inspect fonts visually or establish scientific validity. Save redirected profile/plan JSON only under the work directory, outside the future output.
+Plan evaluates requirements against available in-memory documents produced by real source preparation: `code/figure_spec.json`, `tables/plot-data.json`, `tables/statistics.json`, `evidence/visual-ledger.json` and `evidence/accessibility.json`. Real SVG, final `result.json`, provenance and Agent-supplied files are not yet trustworthy targets and are marked `not_checked/deferred`. An evaluable failed requirement makes `render_ready=false`, adds a completion blocker and exits nonzero after printing the plan; fix it before export. Other completion blockers and deferred items can remain in a render-ready plan, but they are not passes and still block final success.
+
+`agent_required` lists effective required files that neither render nor audit can create; these require genuine case-specific content, not placeholders. Unknown required result values and additional required files are completion blockers but do not prevent an honest provisional render. `plan` does not execute real exports, hash them, validate the fully generated result, inspect fonts visually or establish scientific validity. Save redirected profile/plan JSON only under the work directory, outside the future output.
 
 Referenced source columns are checked before chart parsing. A nonexistent x/y/group/category/value/filter/heatmap variable raises `MISSING_FIELD` with its figure, role and column; this is distinct from a real missing observation and does not change authorized exclusion rules.
+
+## Mandatory task acceptance
+
+### Transcription responsibility and common fields
+
+Set `acceptance.version` exactly to `scientific-viz-acceptance/v1`; `requirements` must be a nonempty array. Transcribe each assertion from the actual task and supporting case materials, not from values observed in current renderer output. Do not convert placeholders into expected values or use output-derived `const` values to make a check pass. If the original requirement is ambiguous or cannot be represented, report that limitation and obtain clarification rather than inventing meaning.
+
+Every requirement contains:
+
+- `id`: a unique lowercase ASCII ID using letters, digits and interior hyphens;
+- `source`: exactly `{document, quote}`, both nonempty strings, locating the human task source and its relevant verbatim quote;
+- `kind`: exactly `json_schema` or `svg_text`;
+- `path`: one safe output-relative POSIX target path, without absolute paths, backslashes, empty/`.`/`..` components or escape; `validation.json` is forbidden as a target.
+
+Unknown requirement or acceptance fields are rejected. There is no optional/skip flag: every requirement is mandatory. `source.document/quote` is for human review only; it does not drive calculations, demonstrate complete transcription or natural-language understanding, and does not automatically add the quoted task document to the provenance/hash chain. Changing acceptance changes the hash-bound FigureSpec and therefore requires a preserved old candidate and a new empty render directory.
+
+Each `acceptance.path` joins the effective required-file union described under **Output files**. The renderer does not invent an acceptance-only Agent file, and naming such a file does not add it to the generated-file manifest.
+
+### `json_schema`
+
+The exact fields are `id/source/kind/path/pointer/schema`; `path` must end in `.json`. The evaluator resolves `pointer` against the JSON document and applies `schema` to the selected value. A missing document or pointer target is not skipped.
+
+Pointers use RFC 6901:
+
+- the empty string `""` selects the whole document; a nonempty pointer starts with `/`;
+- `~0` decodes to `~` and `~1` decodes to `/`; other `~` escapes are invalid;
+- on an object, a numeric token is an object key; on an array, it is an index;
+- array indices allow `0` or a nonzero digit followed by digits, but forbid leading zeros, negative values and `-`;
+- a missing key/index or traversal through a scalar produces `REQUIREMENT_TARGET_MISSING` at execution.
+
+Prefer stable keys. If using an array index such as `/figures/0`, include a `figure_id` assertion in that same figure parent-object schema so reordering cannot silently change the asserted identity.
+
+Acceptance and `output_contract` share the same non-resolving JSON Schema checker. Supported constraining keys are `type`, `required`, `properties`, `items`, `prefixItems`, `enum`, `const`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `minItems`, `maxItems`, `pattern` and `additionalProperties`; `title`, `description`, `$schema`, `$id`, `examples` and `default` are accepted as non-constraining annotations. `additionalProperties` may be boolean or a schema. Unknown constraints fail rather than being ignored; in acceptance their code is `REQUIREMENTS_UNSUPPORTED`.
+
+For an array, each present position covered by `prefixItems` is checked against its corresponding schema. Only tail elements beyond the prefix use `items`; without `items`, that tail is not automatically constrained. Use `minItems`/`maxItems` when exact length matters. Without `prefixItems`, `items` applies to every element as in the legacy subset.
+
+There is no remote resolution, `$ref`, combinational schema (`oneOf`/`anyOf`/`allOf`/`not`), expression evaluation, floating-point tolerance or unordered keyed-set comparison. Ordered `prefixItems`, explicit lengths and scalar/object schemas must express the requirement within this boundary.
+
+For a task-specified category sequence, transcribe it into `group.order` (scatter/line/boxplot) or `category.order` (bar) and assert that declaration with `const` in `code/figure_spec.json`. When ordered statistics are also required, assert the corresponding `tables/statistics.json` `groups` array with exact `minItems`/`maxItems` and `prefixItems`, fixing each position's category/group identity and required values rather than accepting an unordered set. These checks do not prove rendered order: `svg_text.contains` has no node-order semantics, so use independent SVG structure/order inspection and final-size PNG review for legend/tick order. Never derive the expected order from the renderer's current output or add an order assertion to a task that states none.
+
+### `svg_text`
+
+The exact fields are `id/source/kind/path/contains`; `path` must be a `.svg` export declared by the corresponding FigureSpec figure. `contains` is a nonempty array of unique, nonempty, case-sensitive strings. Every string must occur in at least one individual editable `<text>` node.
+
+The check joins only that node's own `itertext()`, so text inside its `tspan` children is included. It does **not** concatenate across separate text nodes, collapse whitespace, perform Unicode normalization, use OCR or inspect rasterized pixels. It does not prove that matched text is visible, unclipped, collision-free or correctly rendered in PNG/PDF. Those questions still require layout gates, format audit and final-size visual inspection.
+
+### Acceptance status and error codes
+
+Acceptance reports use `checked`, `failed` and `not_checked`; only `checked` is a pass. Summary status is `failed` if any item failed, otherwise `not_checked` if any item remains deferred, otherwise `checked`.
+
+| Code | Meaning |
+|---|---|
+| `REQUIREMENTS_MISSING` | A complete figures spec omitted mandatory acceptance. |
+| `REQUIREMENTS_INVALID` | Acceptance structure, version, fields, IDs, source, path, pointer escapes or schema shape is invalid. |
+| `REQUIREMENTS_UNSUPPORTED` | The assertion kind or a recursive schema keyword is outside the supported subset. |
+| `REQUIREMENT_TARGET_MISSING` | An actual required target file or selected JSON Pointer value is missing. |
+| `REQUIREMENT_TARGET_INVALID` | An actual JSON/SVG target cannot be read/parsed as the required document type. |
+| `REQUIREMENT_FAILED` | The target exists but its schema or SVG-text assertion failed. |
+
+### Render and audit terminal gates
+
+Render first runs the same available in-memory acceptance preflight as plan. It exports into a staging directory, re-reads actual staged JSON/SVG targets and evaluates them again; final `result.json` semantics and Agent-supplied targets remain deferred. Any executed failure aborts the render, cleans staging and does not commit output. A committed render is still provisional and `partial`: it does not mean every acceptance item passed.
+
+Audit performs `task_requirements` only after source reload and recomputation, public references, effective required files, real export inspection, fresh byte-for-byte rerender, manifest verification and success-candidate output-contract validation. It evaluates against verified actual documents, real SVGs and the success-candidate result with no deferral allowed. Failure writes itemized acceptance evidence in `validation.json` and transitions the public result to a contract-supported failed/partial value. Identical repeated success or failure reports are byte-deterministic; a different existing report is never overwritten.
+
+These assertions and the renderer's source-recomputing self-audit do not replace independent task-coverage review, independent statistical reimplementation, scientific/causal review or final visual inspection.
 
 ## Sources
 
@@ -73,21 +203,73 @@ Every figure requires `figure_id`, `kind`, `source`, `title`, `caption` and `exp
 
 The renderer uses an explicit non-interactive Matplotlib backend, fixed dimensions, constrained layout, a white background, editable SVG text with a fixed `svg.hashsalt`, and TrueType PDF fonts requested. Do not use tight bounding boxes when exact final dimensions matter. The audit reopens actual files and checks pixel size, PNG resolution metadata/nonblank content, SVG XML/editable text/physical size, and PDF page/MediaBox/xref/trailer/startxref/EOF structure. For the certified current-Matplotlib Type42 classic indirect-object output, it also resolves the Type0/CIDFontType2/FontDescriptor/FontFile2 resource chain and ToUnicode reference and records the actual BaseFont; damaged or dangling font resources fail with `PDF_FONT_RESOURCE`. It also calls the real `render_figure` again in a temporary directory and compares every requested PNG/SVG/PDF byte-for-byte. These checks do not parse every possible PDF object-stream dialect, decode every font program, prove correct substitution or Unicode coverage, replace representative-page visual inspection, or certify scientific correctness and journal acceptance.
 
+### Explicit observed-category order
+
+Scatter, line and boxplot `group` objects accept optional `order`; bar `category` accepts the same optional field. It must be a nonempty JSON array whose entries are unique, nonblank strings. For example:
+
+```json
+"group": {
+  "column": "catalyst_family",
+  "label": "Catalyst formulation",
+  "order": ["Control", "Low promoter", "High promoter"]
+}
+```
+
+```json
+"category": {
+  "column": "arm",
+  "label": "Arm",
+  "order": ["Control", "Low promoter", "High promoter"]
+}
+```
+
+After explicit filters and all authorized invalid-value/category exclusions, the declared list must exactly equal the **actual observed category set**. A missing observed category, an extra unobserved category, duplicates, an empty list, blank/non-string entries or a non-array value raises `CATEGORY_ORDER`. The renderer does not append omitted categories, retain empty legend entries or delete data to make the list fit. If filters leave only two categories, the declaration must contain exactly those two; `order` is not a filter.
+
+Without an `order` key, the existing historical alphabetical group/category ordering is returned unchanged and no `order: []` or other mapping field is introduced. This preserves the no-order branch rather than redefining its default. Explicit order has these scopes:
+
+- scatter/line: drives `statistics.groups`, color/marker/linestyle assignment, render artist order and legend order, without reordering `plot_data.points`, element/source row IDs, raw/plotted values or the established `sort_x` behavior;
+- boxplot: drives boxes/statistics, x positions, styles, subtitle n sequence and ticks, without changing each group's distribution statistics or member/outlier source-row order;
+- bar: drives categories, bars/statistics, x positions, n annotations and ticks, without changing aggregates, errors, n, member source rows or zero baseline.
+
+`group.order` does not reorder line categorical-x, which remains first-observed; there is no new `x.order`. Histogram and heatmap gain no category-order semantics from this field.
+
+Every nonblank category string is literal, including `__all__` and other underscore-prefixed names. Groupedness is determined by the presence of the `group` mapping, not by a category's spelling. A real `__all__` category is preserved in order declarations, scatter/line point groups, statistics, the visual ledger, legends and boxplot ticks. Genuinely ungrouped output retains the historical public `All` label and internal compatibility behavior. When an underscore-prefixed category would be hidden by Matplotlib's automatic legend discovery, the renderer binds explicit artists and labels; this does not replace independent SVG-order and final-PNG inspection.
+
+### Narrow physical re-layout and legend fallback
+
+When `placement_width_in <= 4.0`, the renderer measures text with the actual Matplotlib font properties and wraps title, subtitle, x/y axis titles and heatmap ticks at unchanged font size. The title becomes figure-centered so an off-center axes/colorbar does not create a false width budget. Wrapping preserves all non-whitespace characters and does not truncate or insert ellipses; an individually over-wide token can be split at character boundaries, which is not a universal typography guarantee. Heatmap tick formatters are updated so redraws retain wrapping. The figure is laid out directly at its declared physical width and height, not exported wide and subsequently scaled. The 4.0-inch threshold is an implementation branch, not a journal rule.
+
+Grouped scatter/line legends are placed by measuring actual marker/line collisions at four inside corners. If a zero-collision corner exists, it is used. If all four collide, V3 measures figure-level `outside lower center` and then `outside center right`; these outside legends participate in constrained layout. A candidate must be fully inside the fixed canvas, have zero measured data collision, and leave axes width and height each greater than 20% of the canvas dimension. The first viable candidate is used; if none fits, `LAYOUT_LEGEND_UNFITTABLE` is blocking. Final residual collision is also blocking. The locally inspected narrow Wine fallback was the bottom outside legend; this is not proof that every right-side or arbitrary dense-data case is viable.
+
+Narrow heatmaps additionally use a horizontal colorbar and `aspect="auto"`, while ordinary-width heatmaps begin with a vertical colorbar and square-cell aspect. At narrow placement, cell text retains three-decimal r and optional n but omits repeated `r=`; the subtitle/colorbar still define r.
+
+An ordinary-width heatmap first completes its original layout. The renderer measures x/y tick geometry in final display space, not from a provisional draw. If no recovery condition exists, it retains that original layout and does not invoke controlled wrapping. The same clean recovery request is raised either by an actual final-geometry tick collision or when the initial `_fit_text_to_figure` call raises `LAYOUT_CLIPPED` before that collision measurement. The latter conversion is gated on `kind == "heatmap"`, `placement_width_in > 4.0`, and the absence of the recovery marker. Any other `VizError`, narrow/recovered figures and non-heatmaps retain their original error path. Recovery discards the unexported figure, cleanly rebuilds once from unchanged prepared data, and invokes `_apply_controlled_wrapping(..., force_heatmap=True)` from stable initial geometry before final fitting. The public wrapper permits only `[False, True]` private render attempts; residual failures remain explicit and export nothing. This is bounded recovery, not a rule that every wide heatmap is wrapped or every extreme label can fit.
+
+**All heatmaps, regardless of width**, finish with adjacent x/y tick-label intersection checks and each cell annotation bbox checked against its own data-cell bounds. Failures are `LAYOUT_TICK_COLLISION` and `LAYOUT_CELL_TEXT_OVERFLOW`; general unrecovered text overflow is `LAYOUT_CLIPPED`. The final gates record actual geometry and do not silently shrink fonts, rotate/drop labels or truncate variables. Extreme labels/matrix sizes can still fail explicitly. Local wide no-collision figure-byte stability and the collision-triggered C04 result are bounded evidence for the recorded cases, not a universal guarantee.
+
+### Heatmap cividis, grayscale direction and RGB8 contrast
+
+All heatmaps use `cividis` with `vmin=-1`, `vmax=1` and nearest interpolation; data range never silently changes the norm. The colorbar label is `Pearson r: dark=-1, light=+1`, making low-r dark and high-r light explicit. Signed r values and optional pairwise-complete n remain printed, so direction is not conveyed by color alone. Local V3 grayscale experiments checked 257 equally spaced RGB8 samples for nondecreasing sRGB relative luminance within their declared tolerance and inspected selected color and Pillow `L` outputs at wide and narrow sizes. This is bounded experimental evidence, not a runtime promise for all printers, displays or grayscale conversions.
+
+For each cell, `_heatmap_annotation_style` obtains the normalized-r `cividis` color through Matplotlib with `bytes=True`, uses the resulting three 8-bit RGB channels (not unquantized colormap floats), linearizes sRGB, and computes relative luminance with weights 0.2126/0.7152/0.0722. It calculates black and white contrast, chooses the larger and records background RGB/HEX/luminance, both candidate ratios, text color and selected ratio in structured evidence. This aligns the recorded color with Matplotlib's 8-bit export path; it is not a claim that the main script independently samples every final antialiased PNG pixel.
+
+The selected contrast and local grayscale checks do not certify complete WCAG compliance, every color-vision deficiency (CVD), every grayscale device, or independent visual acceptance. Final-size color and, when relevant, grayscale inspection remains necessary.
+
 ## Chart-specific mappings
 
 ### `scatter`
 
-Requires quantitative `x` and `y`. Optional `group={column,label}` creates a stable color and marker mapping. Every point writes its source row ID, raw x/y and plotted x/y to the ledger. Use marker shape as redundant encoding; color alone is insufficient. Log scales require `scale="log"` and strictly positive values unless authorized exclusions are explicit.
+Requires quantitative `x` and `y`. Optional `group={column,label}` creates a stable color and marker mapping; optional `group.order` follows the exact observed-set contract above and drives statistics/style/artist/legend order without reordering points. Every point writes its source row ID, raw x/y and plotted x/y to the ledger. Use marker shape as redundant encoding; color alone is insufficient. Log scales require `scale="log"` and strictly positive values unless authorized exclusions are explicit.
 
-Scatter defaults to `alpha=0.60`, fixed marker area and no edge-based hiding of density. It never jitters, samples, deduplicates or changes coordinates. Structured statistics, plot data and the ledger record `unique_xy_count`, `coincident_extra_rows`, `coincident_rows_involved`, `max_coincident_n`, corresponding within-group counts, and cross-group shared-site/row/pair counts. Captions disclose the exact counts and limitation. `tables/statistics.json` writes scatter/line `groups` as ordered records with `category` and integer `n`, rather than an ambiguous name-to-count mapping. Every scatter displays total n; when exact coincidence exists, the subtitle also reports unique x–y sites and maximum rows per site. Grouped scatter/line legends are placed by measuring actual marker/line collisions for four corner candidates in display coordinates, then minimizing collision count, area and a fixed corner order; zero collision is not guaranteed for every possible dense dataset. Before export, actual visible text extents are checked against fixed figure bounds. A deterministic constrained-layout rectangle iteration may correct clipping without changing canvas dimensions; unrecoverable overflow raises `LAYOUT_CLIPPED` instead of exporting a clipped figure. Alpha can reveal density layering but cannot make coincident observations individually visible.
+Scatter defaults to `alpha=0.60`, fixed marker area and no edge-based hiding of density. It never jitters, samples, deduplicates or changes coordinates. Structured statistics, plot data and the ledger record `unique_xy_count`, `coincident_extra_rows`, `coincident_rows_involved`, `max_coincident_n`, corresponding within-group counts, and cross-group shared-site/row/pair counts. Captions disclose the exact counts and limitation. `tables/statistics.json` writes scatter/line `groups` as ordered records with `category` and integer `n`, rather than an ambiguous name-to-count mapping. Every scatter displays total n; when exact coincidence exists, the subtitle also reports unique x–y sites and maximum rows per site. Alpha can reveal density layering but cannot make coincident observations individually visible. Grouped legends follow the measured inside-corner/outside-fallback gates above, and all figures undergo fixed-canvas text-bound checks.
 
 ### `line`
 
-Requires `x`, `y`, optional `group`. Line `x` **must explicitly declare** `type` as `numeric`, `temporal` or `category`; there is no inference or fallback between types. Examples are `{"column":"time","type":"temporal","label":"Time","scale":"linear"}` and `{"column":"dose","type":"numeric","label":"Dose","scale":"linear"}`. Temporal values are parsed row by row as ISO dates/datetimes (`Z` is accepted). A malformed/missing required x value fails by default; only `allow_exclude_invalid=true` permits excluding that row, with its source row ID and parse reason in the ledger/caption. Category x preserves first-observed category order. Log x is available only for positive numeric values. Sorting is explicit: set `sort_x=true` only when connecting the ordered observations is scientifically meaningful. Never connect across missing observations without disclosing it. Each point is ledgered. Groups receive distinct line styles and markers.
+Requires `x`, `y`, optional `group`. Line `x` **must explicitly declare** `type` as `numeric`, `temporal` or `category`; there is no inference or fallback between types. Examples are `{"column":"time","type":"temporal","label":"Time","scale":"linear"}` and `{"column":"dose","type":"numeric","label":"Dose","scale":"linear"}`. Temporal values are parsed row by row as ISO dates/datetimes (`Z` is accepted). A malformed/missing required x value fails by default; only `allow_exclude_invalid=true` permits excluding that row, with its source row ID and parse reason in the ledger/caption. Category x preserves first-observed category order and is independent of optional `group.order`; the latter follows the exact observed-set contract and drives group statistics/style/artist/legend order only. Log x is available only for positive numeric values. Sorting is explicit: set `sort_x=true` only when connecting the ordered observations is scientifically meaningful. Never connect across missing observations without disclosing it. Each point is ledgered. Groups receive distinct line styles and markers, and grouped legends use the measured collision/fallback procedure above.
 
 ### `bar`
 
-Requires `category={column,label}`, `value={column,stat,label,unit}` and `error`. Supported statistics are `mean` and `count`. For `mean`, `error` is one of:
+Requires `category={column,label}`, `value={column,stat,label,unit}` and `error`. Optional `category.order` follows the exact observed-set contract and drives category/bar/statistics/x-position/n-annotation/tick order without changing group computations or source rows. Supported statistics are `mean` and `count`. For `mean`, `error` is one of:
 
 ```json
 {"kind": "sd", "ddof": 1}
@@ -128,15 +310,15 @@ Requires `value={column,label,unit}` and `bins` (a positive integer or an explic
 
 ### `boxplot`
 
-Requires `value={column,label,unit}` and optional `group={column,label}`. The ledger stores n, quartiles, median, whisker limits and outlier row IDs using the declared percentile method. At least one valid observation and one drawable box/visual element are mandatory; authorized exclusion of every value is a `NO_DATA` failure, not a successful empty chart. A generated subtitle states the 1.5×IQR observed-extrema whisker rule and exact group n; the full definition remains in the caption. A boxplot summarizes a distribution; it must not be described as an error bar or confidence interval.
+Requires `value={column,label,unit}` and optional `group={column,label}`. Optional `group.order` follows the exact observed-set contract and drives boxes/statistics/x positions/styles/subtitle/ticks without changing within-group distributions or source/outlier row order. The ledger stores n, quartiles, median, whisker limits and outlier row IDs using the declared percentile method. At least one valid observation and one drawable box/visual element are mandatory; authorized exclusion of every value is a `NO_DATA` failure, not a successful empty chart. A generated subtitle states the 1.5×IQR observed-extrema whisker rule and exact group n; the full definition remains in the caption. A boxplot summarizes a distribution; it must not be described as an error bar or confidence interval.
 
 ### `heatmap`
 
-Requires `variables`: a list of at least two numeric column names, plus `label` and optional `unit` metadata. It computes Pearson correlations with pairwise-complete observations and records the exact n for every cell. Each pair is divided by its max-absolute value before centering and dot products, avoiding overflow at scales such as `1e308`; all intermediates must remain finite, and only an overshoot within the documented floating-point rounding tolerance may be clamped to [-1, 1]. Set `show_n=true` to print n beside r. The color scale is fixed to [-1, 1], a generated subtitle defines Pearson r and pairwise-complete n, and the caption states pairwise completeness and any axis abbreviation key. For every cell, the renderer computes sRGB relative luminance from the actual coolwarm background, evaluates black and white annotation contrast, selects the higher-contrast color, and records both candidates and the chosen ratio in structured evidence. This check does not replace final-size visual inspection or certify every color-vision condition. Constant columns or fewer than two paired rows fail explicitly.
+Requires `variables`: a list of at least two numeric column names, plus `label` and optional `unit` metadata. It computes Pearson correlations with pairwise-complete observations and records the exact n for every cell. Each pair is divided by its max-absolute value before centering and dot products, avoiding overflow at scales such as `1e308`; all intermediates must remain finite, and only an overshoot within the documented floating-point rounding tolerance may be clamped to [-1, 1]. Set `show_n=true` to print n beside r. The color scale is fixed to [-1, 1], a generated subtitle defines Pearson r and pairwise-complete n, and the caption states pairwise completeness and any axis abbreviation key. Constant columns or fewer than two paired rows fail explicitly. Cividis direction, RGB8 contrast and all-width heatmap geometry follow the shared gates above; they do not replace final-size inspection or certify every color-vision/grayscale condition.
 
 ### Physical category budget for scatter/line/bar/boxplot
 
-Every categorical encoding is checked separately: scatter/line/boxplot group labels, line categorical-x labels, and bar category labels. Let `W = width_in × 72` be final width in points and `F = min_font_pt`. The conservative limits are `floor(W / 24)` categories and `floor(W / (0.60 × F))` total Python characters across that encoding's labels. Exceeding either raises `CATEGORY_BUDGET`. The renderer never silently keeps a Top-N subset. These limits intentionally reject crowded encodings before export; use a wider final figure or a scientifically justified explicit filter/new figure instead. A normal three-species Iris encoding (`Iris-setosa`, `Iris-versicolor`, `Iris-virginica`) fits the illustrative 4.5-inch, 7-pt export.
+Every categorical encoding is checked separately: scatter/line/boxplot group labels, line categorical-x labels, and bar category labels. Let `W = width_in × 72` be final width in points and `F = min_font_pt`. The conservative limits are `floor(W / 24)` categories and `floor(W / (0.60 × F))` total Python characters across that encoding's labels. Exceeding either raises `CATEGORY_BUDGET`. The renderer never silently keeps a Top-N subset. These limits intentionally reject crowded encodings before export; use a wider final figure or a scientifically justified explicit filter/new figure instead. A normal three-species Iris encoding (`Iris-setosa`, `Iris-versicolor`, `Iris-virginica`) fits the illustrative 4.5-inch, 7-pt export. Narrow re-layout does not disable this budget.
 
 ## Output files
 
@@ -153,9 +335,29 @@ The renderer writes:
 - `evidence/manifest.json`, whose SHA256 entries cover every core evidence file, normalized contract, reproduction record, both byte-identical code entrypoints, copied specification, every source snapshot, caption and requested figure output. The manifest cannot hash itself and therefore is not one of its own entries;
 - a provisional, contract-projected `result.json` with a nonterminal `partial`-equivalent status.
 
+### Portable path identity and copied-input safety
+
+`BUILTIN_OUTPUT_PATHS` defines fixed public artifact identities. Any required/acceptance path whose `casefold()` matches a built-in must retain that built-in's exact spelling: `Result.json`, `RESULT.json` and `Tables/Plot-Data.json` are invalid aliases, not platform-dependent alternatives. The same reserved-spelling rule applies on Windows and POSIX; no temporary lowercase disk identity is introduced.
+
+Every public path component must also be a portable basename. Colons (including NTFS ADS syntax), trailing dots/spaces, ASCII controls, `< > " | ? *`, and Windows device basenames—including extension forms of CON, PRN, AUX, NUL, COM1–COM9, LPT1–LPT9, their superscript ¹/²/³ forms, and CONIN$/CONOUT$—are rejected on every host. Required-file entry points normally report `OUTPUT_PATH`; acceptance compilation reports `REQUIREMENTS_INVALID`. Ordinary nested POSIX-relative paths remain valid. This is not a proof against every 8.3 short name, Unicode normalization alias, symlink/junction or host-specific filesystem alias.
+
+Distinct spellings sharing one casefold identity are blocking conflicts within `output_contract.required_files`, within acceptance paths, across the effective required union, and between those paths and generated built-in/dynamic figure, caption and source-snapshot destinations. Depending on where the conflict is found, the error is `CONTRACT_UNSUPPORTED`, `REQUIREMENTS_INVALID` or `REPRODUCTION_PATH_CONFLICT`. Exact duplicates in the contract-plus-acceptance combination remain one effective obligation; casefold aliases are not deduplicated into a portable path.
+
+`plan`, `render` and `audit` call the recursive raw-copy machine-path check for the entire specification and raw inline/external contract. It covers dictionary keys, nested lists/dictionaries and every string, including acceptance source/schema annotations and `result_values`. Windows drive/UNC, POSIX absolute paths and case-insensitive file URIs are blocked with `ABSOLUTE_PATH_OUTPUT`; URI coverage includes `file:/`, `file://`, `file:///` and Windows drive/UNC forms. Render rejects them before creating staging, and diagnostics redact the complete URI token as `<file-url>` rather than echoing a private tail. The only copied-spec syntax exception is an acceptance requirement's RFC 6901 `pointer`, which the acceptance compiler still validates. Raw scientific source-snapshot bytes are a separate data exception: they are neither sanitized nor rewritten. Ordinary relative paths and scientific slash text are not permission to embed a machine path in a byte-exact public spec/contract copy.
+
+### Effective required files and public deliverables
+
+V3 computes, with first occurrence preserved:
+
+```text
+effective_required_files = original output_contract.required_files ∪ every acceptance.path
+```
+
+This union consistently drives `plan.agent_required`, render/audit deliverable selection, `plan.required_not_enumerated`, public-result reference checks and audit file existence. An acceptance-only Agent target is not generated automatically and is not added to the generated-file manifest merely by being referenced; renderer-generated targets retain their normal manifest rules.
+
 The public `result.json` is projected from internal evidence through the case's original `output_contract`; internal `figures`/`analysis`/`environment` fields are not imposed when the contract forbids them. With `additionalProperties:false`, only declared properties are emitted, recursively including nested figure/source/analysis objects. Audit checks public references only when their fields are actually permitted and present; complete internal provenance and evidence checks remain mandatory. `change_records` maps to internal changes, and `run_status` is an alias for status. If an otherwise unknown required property has no generated source, the case may supply its exact value explicitly at top-level `spec.result_values`; generated fields cannot be overridden and unknown values are never guessed.
 
-When permitted by the schema and not bounded by `maxItems`, `deliverables` is the normalized, safety-checked, duplicate-free union of all generated artifacts (including `result.json`, both code entrypoints and the manifest itself) and every original `output_contract.required_files` entry. With `maxItems`, the public list is instead a deterministic priority projection that never exceeds the bound:
+When permitted by the schema and not bounded by `maxItems`, `deliverables` is the normalized, safety-checked, duplicate-free union of all generated artifacts (including `result.json`, both code entrypoints and the manifest itself) and every effective required-file entry. With `maxItems`, the public list is instead a deterministic priority projection that never exceeds the bound:
 
 1. `result.json`;
 2. each figure in FigureSpec order as one atomic bundle containing every declared format in its declared order followed by `captions/<figure_id>.md`;
@@ -164,21 +366,21 @@ When permitted by the schema and not bounded by `maxItems`, `deliverables` is th
 5. `evidence/provenance.json`, `evidence/reproduction.json`, `evidence/manifest.json`, `evidence/environment.json`, `evidence/visual-ledger.json`, `evidence/output-contract.json`, `evidence/run.log`, `evidence/accessibility.json`;
 6. additional required-only paths in lexical order, then source snapshots in lexical order, then all remaining eligible non-figure paths in lexical order.
 
-A figure bundle that cannot fit is omitted whole; a lower-priority phase may not reintroduce individual formats or its caption through `required_files`. Render and audit call the same selector and require identical results. The projection reaches `minItems` or raises an explicit `CONTRACT_FAIL`, including when the available unique safe paths cannot satisfy it; no placeholder is fabricated. The recursive schema validator still applies `items` and every other supported constraint to the selected array.
+A figure bundle that cannot fit is omitted whole; a lower-priority phase may not reintroduce individual formats or its caption through required-file entries. Render and audit call the same selector and require identical results. The projection reaches `minItems` or raises an explicit `CONTRACT_FAIL`, including when the available unique safe paths cannot satisfy it; no placeholder is fabricated. The recursive schema validator still applies `items`, `prefixItems` and every other supported constraint to the selected array.
 
-`maxItems` constrains only this public enumeration. It never removes actual generated evidence, reduces the manifest, or relaxes `required_files`: audit checks **all** original required files regardless of whether they appear in `deliverables`, and omission of lower-priority optional evidence from the public list is not itself a failure. An additional required file is not fabricated: it must really exist by audit. On a first audit only, a listed `validation.json` may be pending solely when that exact path is an original required file produced by the current audit; the successful or failed audit must really write it before returning. Every other listed deliverable must already be a real output-contained file.
+`maxItems` constrains only this public enumeration. It never removes actual generated evidence, reduces the manifest, or relaxes effective required files: audit checks **all** of them regardless of whether they appear in `deliverables`, and omission of lower-priority optional evidence from the public list is not itself a failure. An additional required file is not fabricated: it must really exist by audit. On a first audit only, a listed `validation.json` may be pending solely when that exact path is an effective required file produced by the current audit; the successful or failed audit must really write it before returning. Every other listed deliverable must already be a real output-contained file.
 
-A schema may be direct or wrapped by exactly one of `schema`, `result_schema`, `result`, `result.json`, `result_json`; repeated identical aliases are accepted, conflicting aliases or mixing wrappers with direct constraints fail. An external contract's case-relative path and source SHA256 enter provenance, and its normalized snapshot is rechecked on audit. The audit implements the documented JSON Schema subset (`type`, `required`, `properties`, `items`, `enum`, `const`, numeric/string/array bounds, `pattern`, and `additionalProperties`) plus `required_files`. Unsupported constraints are explicit failures, never silently ignored. Public figure/source lists, provenance figure IDs and output formats must be unique, complete and exactly match FigureSpec. The public deliverable list must be duplicate-free and exactly match the shared bounded selector; duplicates cannot substitute for missing entries or complete figure bundles.
+A schema may be direct or wrapped by exactly one of `schema`, `result_schema`, `result`, `result.json`, `result_json`; repeated identical aliases are accepted, conflicting aliases or mixing wrappers with direct constraints fail. An external contract's case-relative path and source SHA256 enter provenance, and its normalized snapshot is rechecked on audit. Output contract and acceptance use the shared JSON Schema subset documented above plus the contract-only `required_files` convention. Unsupported constraints are explicit failures, never silently ignored. Public figure/source lists, provenance figure IDs and output formats must be unique, complete and exactly match FigureSpec. The public deliverable list must be duplicate-free and exactly match the shared bounded selector; duplicates cannot substitute for missing entries or complete figure bundles.
 
 ## Reproduction inputs and environment
 
-The validated runtime is Python 3.12.14, NumPy 2.5.3, Matplotlib 3.11.2 and Pillow 12.3.0, using the Agg backend and packages from their official Python distributions. Prefer platform-preinstalled packages identified by `environment/resources.yaml`; no installation or network access is needed during rendering. In a separate local environment that lacks them and permits installation, run `python -m pip install numpy==2.5.3 matplotlib==3.11.2 pillow==12.3.0`. Other versions are not certified for byte-identical exports.
+The validated runtime is Python 3.12.14, NumPy 2.5.3, Matplotlib 3.11.2 and Pillow 12.3.0, using the Agg backend and packages from their official Python distributions. Use actual platform-preinstalled packages; if the platform supplies an external `environment/resources.yaml`, use it as environment metadata, not as a bundled Skill resource. No installation or network access is needed during the validated rendering environment. In a separate local environment that lacks them and permits installation, run `python -m pip install numpy==2.5.3 matplotlib==3.11.2 pillow==12.3.0`. Other versions are not certified for byte-identical exports.
 
 Run the recorded `rerun.render_command` and then `rerun.audit_command` argument arrays from the original case directory. Replace `<original-output>` and `<new-empty-output>` with non-absolute paths as documented in the record; no machine-specific absolute path is embedded in the commands. The original byte-identical case file and case-relative source tree must be present. The copied specification remains bound to that case through `--case`.
 
 Byte-for-byte rerender comparisons still require the **recorded Python, NumPy, Matplotlib and Pillow versions and the same font environment** (installed font files, family fallback/discovery configuration and Matplotlib font cache). Matching only a font-family name is insufficient. Byte identity is not promised across different operating systems, dependency versions or font environments. Source snapshots exist to bind exact input provenance and detect substitution; they are not scientific conclusions, do not independently validate the original source, and must never be cited as scientific findings.
 
-## Audit and final status
+## Audit, recovery and final status
 
 Run:
 
@@ -186,8 +388,12 @@ Run:
 python <skill-dir>/scripts/scientific_viz.py audit --case <actual-case.json> --spec <work-directory>/figure_spec.json --output <candidate-output>
 ```
 
-The audit reloads the source, recomputes plot data/statistics/ledger/captions (including bar `show_n`, subtitles, n-label anchors and axis limits), exactly regenerates environment/accessibility/run-log evidence, and compares both `code/scientific_viz.py` and `code/reproduce.py` with the running renderer and each other, `code/figure_spec.json` with the current input specification, and every source snapshot with its actual current source **byte-for-byte**. It also regenerates the reproduction record, verifies renderer/reproduce identity and the complete evidence-manifest hash chain, checks result references and required files, performs real temporary rerenders/content comparisons, and validates the result contract before writing deterministic `validation.json`. If `required_files` lists `validation.json`, that one audit-generated file is deliberately satisfied by the final write rather than required to pre-exist; the first successful audit therefore succeeds and an identical repeat audit remains byte-identical. An audit failure also writes its real failure report. Every other required file must already exist. Success selects a contract-supported terminal value (`success` for a `success/partial/failed` enum, or `complete` for a `complete/partial` enum). Failure selects `failed` when supported, otherwise `partial`; it never leaves a success claim. Both `status` and `run_status` are transitioned only when present. A pre-existing different audit report is not overwritten. A nonzero exit is a blocking failure until fixed or honestly delivered with the contract-supported failure/partial state.
+The audit reloads the source, recomputes plot data/statistics/ledger/captions (including bar `show_n`, subtitles, n-label anchors and axis limits), exactly regenerates environment/accessibility/run-log evidence, and compares both `code/scientific_viz.py` and `code/reproduce.py` with the running renderer and each other, `code/figure_spec.json` with the current input specification, and every source snapshot with its actual current source **byte-for-byte**. It also regenerates the reproduction record, verifies renderer/reproduce identity and the complete evidence-manifest hash chain, checks result references and effective required files, performs real temporary rerenders/content comparisons, and validates the success-candidate result contract before the final `task_requirements` acceptance gate.
 
-For an audit failure caused only by a missing additional required file or an editable contract-permitted content field, move the failed `validation.json` into an audit-history directory outside the output, add the genuine content, and rerun audit in the same output. Preserve the historical failure and do not enumerate it as a final deliverable. If case, spec, source or renderer changed, preserve the entire old candidate and render into a new empty directory because its hash-bound evidence is no longer valid. A different existing audit report is never overwritten or deleted to bypass this rule.
+Final audit permits no deferred acceptance item. It writes deterministic `validation.json` with itemized acceptance results. Acceptance against the exact `result.json` target uses the in-memory success-candidate document placed in `verified_documents`; if that candidate is unavailable, final evaluation is a target-invalid failure rather than a fallback to stale pre-audit disk content. If `validation.json` is an effective required file, that one audit-generated file is deliberately satisfied by the final write rather than required to pre-exist; the first successful audit therefore succeeds and an identical repeat audit remains byte-identical. An audit failure also writes its real failure report. Every other effective required file must already exist. Success selects a contract-supported terminal value (`success` for a `success/partial/failed` enum, or `complete` for a `complete/partial` enum). Failure selects `failed` when supported, otherwise `partial`; it never leaves a success claim. Both `status` and `run_status` are transitioned only when present. A pre-existing different audit report is not overwritten. A nonzero exit is a blocking failure until fixed or honestly delivered with the contract-supported failure/partial state.
 
-The report distinguishes `checked`, `failed` and `not_checked`. Rendering and palette heuristics do not prove causal claims, experimental validity, full accessibility or compliance with an unspecified journal.
+For a non-conflicting terminal commit, `_commit_terminal_state` snapshots the previous bytes or absence of both `result.json` and `validation.json`, retains per-file `atomic_write_bytes`, and adds application-level two-file rollback. A failure in either write, including an injected interruption between writes, triggers best-effort restoration and byte/existence verification of both old states. Recoverable write failure reports `TERMINAL_WRITE`; rollback failure continues with the other file, attempts a best-effort non-success result and raises `TERMINAL_INTEGRITY`. Normal first/repeat audit bytes remain deterministic. This small transaction does not claim cross-file filesystem atomicity, hard-power-loss recovery, or rollback after an abrupt kill that prevents rollback code from executing.
+
+For an audit failure caused only by a missing additional effective required file (including an acceptance-only Agent file) or an editable contract-permitted free-text content field, move the failed `validation.json` into an audit-history directory **outside the output**, add the genuine content, and rerun audit in the same output. Preserve the historical failure and do not enumerate it as a final deliverable. If case, FigureSpec (including acceptance), source or renderer changed, preserve the entire old candidate and render into a new empty directory because its hash-bound evidence is no longer valid. A different existing audit report is never overwritten or deleted to bypass this rule.
+
+The report distinguishes `checked`, `failed` and `not_checked`. Independently compare acceptance with the original task for omissions, independently recompute critical statistics where feasible, and inspect every final-size PNG. Rendering, task assertions and palette/layout heuristics do not prove arbitrary natural-language understanding, causal claims, experimental validity, full accessibility, CVD/WCAG compliance or compliance with an unspecified journal.

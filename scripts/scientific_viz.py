@@ -40,6 +40,7 @@ from PIL import Image
 
 
 SPEC_VERSION = "scientific-figure-spec/v1"
+ACCEPTANCE_VERSION = "scientific-viz-acceptance/v1"
 REPORT_VERSION = "scientific-viz-validation/v1"
 RENDERER_COPY_PATH = "code/scientific_viz.py"
 REPRODUCE_COPY_PATH = "code/reproduce.py"
@@ -58,7 +59,7 @@ PALETTE = (
 )
 MARKERS = ("o", "s", "^", "D", "v", "P", "X", "<")
 SCATTER_ALPHA = 0.60
-HEATMAP_CMAP_NAME = "coolwarm"
+HEATMAP_CMAP_NAME = "cividis"
 LINESTYLES = ("-", "--", "-.", ":", (0, (5, 2)), (0, (3, 1, 1, 1)), (0, (1, 1)), (0, (7, 2, 1, 2)))
 FORMATS = {"png", "svg", "pdf"}
 KINDS = {"scatter", "line", "bar", "histogram", "boxplot", "heatmap"}
@@ -67,6 +68,59 @@ ID_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 DRIVE_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]")
 POSIX_ROOT_RE = re.compile(
     r"(?<![:A-Za-z0-9_])/(?:app|home|Users|input|tmp|var|etc|mnt|opt|root|private|Volumes|data|work|workspace|output|usr|bin|sbin|lib|lib64|run|srv|boot|proc|sys|dev)(?:/|\b)"
+)
+
+# These are the renderer's fixed public identities, not host-dependent paths.
+# A required/acceptance path must use this exact spelling on every platform.
+BUILTIN_OUTPUT_PATHS = (
+    "result.json",
+    AUDIT_REPORT_PATH,
+    RENDERER_COPY_PATH,
+    REPRODUCE_COPY_PATH,
+    SPEC_COPY_PATH,
+    REPRODUCTION_PATH,
+    "tables/plot-data.json",
+    "tables/statistics.json",
+    "evidence/provenance.json",
+    "evidence/environment.json",
+    "evidence/visual-ledger.json",
+    "evidence/run.log",
+    "evidence/accessibility.json",
+    "evidence/output-contract.json",
+    "evidence/manifest.json",
+)
+_BUILTIN_OUTPUT_BY_CASEFOLD = {path.casefold(): path for path in BUILTIN_OUTPUT_PATHS}
+_WINDOWS_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"com{index}" for index in range(1, 10)}
+    | {f"lpt{index}" for index in range(1, 10)}
+    | {f"com{suffix}" for suffix in ("¹", "²", "³")}
+    | {f"lpt{suffix}" for suffix in ("¹", "²", "³")}
+)
+
+# Redact an entire path token, including the private tail.  Quoted paths end at
+# their matching quote.  Bare paths continue to a safe right boundary because
+# spaces and apostrophes are legal filename characters; this may also remove
+# trailing prose, but never leaves a secret tail.  A POSIX slash must be followed
+# immediately by a nonspace character, so scientific "mg / kg" stays intact;
+# kg/m^3, and/or and 1/2 are excluded by the left-boundary check.
+POSIX_ABSOLUTE_RE = re.compile(r"(?<![:A-Za-z0-9_\\/.#])/(?=\S)")
+# A file URI is absolute when its scheme is followed by slash/backslash forms
+# (file:/..., file://..., file:///...) or by a Windows drive.  In particular,
+# do not require two slashes: RFC 8089 permits the single-slash form.  Matching
+# the scheme also avoids treating scientific slash text as a file URI.
+_FILE_URI_PREFIX = r"file:(?:[\\/]+|[A-Za-z]:[\\/])"
+FILE_URI_RE = re.compile(_FILE_URI_PREFIX, re.IGNORECASE)
+_MESSAGE_PATH_PREFIX = (
+    r"(?:" + _FILE_URI_PREFIX + r"|[A-Za-z]:[\\/]|\\\\\?\\(?:UNC\\)?|\\\\\.\\|\\\\|//|/(?=\S))"
+)
+_SAFE_MESSAGE_PATH_RE = re.compile(
+    r"(?<![:A-Za-z0-9_\\/.\-])(?:"
+    r"(?P<single>'(?:" + _MESSAGE_PATH_PREFIX + r")[^']*')"
+    r"|(?P<double>\"(?:" + _MESSAGE_PATH_PREFIX + r")[^\"]*\")"
+    r"|(?P<bare>(?:" + _MESSAGE_PATH_PREFIX + r")[^\r\n\]\[<>|]*)"
+    r")",
+    re.IGNORECASE,
 )
 
 
@@ -209,13 +263,23 @@ def _same_bytes(left: Path, right: Path) -> bool:
 
 
 def _safe_message(message: str) -> str:
-    message = DRIVE_RE.sub("<absolute-path>/", message)
-    message = POSIX_ROOT_RE.sub("<absolute-path>/", message)
-    message = re.sub(r"file://[^\s'\"]+", "<file-url>", message)
-    return message[:1600]
+    """Remove complete machine-path tokens without exposing their private tails."""
+    def redact(match: re.Match[str]) -> str:
+        token = match.group(0)
+        quote = token[0] if token.startswith(("'", '"')) else ""
+        core = token[1:] if quote else token
+        placeholder = "<file-url>" if core.lower().startswith("file:") else "<absolute-path>"
+        return quote + placeholder + quote if quote else placeholder
+
+    return _SAFE_MESSAGE_PATH_RE.sub(redact, message)[:1600]
 
 
 def _assert_no_machine_paths(value: Any) -> None:
+    """Recursively block machine paths in public structured strings.
+
+    Raw scientific source snapshots are deliberately not passed here: their
+    bytes are scientific inputs, not strings rewritten for publication.
+    """
     if isinstance(value, dict):
         for key, item in value.items():
             _assert_no_machine_paths(str(key))
@@ -224,8 +288,53 @@ def _assert_no_machine_paths(value: Any) -> None:
         for item in value:
             _assert_no_machine_paths(item)
     elif isinstance(value, str):
-        if DRIVE_RE.search(value) or "\\\\" in value or "file://" in value or POSIX_ROOT_RE.search(value):
+        if (
+            DRIVE_RE.search(value)
+            or "\\\\" in value
+            or FILE_URI_RE.search(value)
+            or POSIX_ROOT_RE.search(value)
+        ):
+            # Never include the offending value: it can itself be the secret.
             raise VizError("ABSOLUTE_PATH_OUTPUT", "An output string contains a machine absolute path; use case/output-relative paths")
+
+
+def _assert_copy_machine_paths(value: Any, location: tuple[Any, ...] = ()) -> None:
+    """Recursive raw-copy check with one syntax-aware JSON Pointer exception."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key_text = str(key)
+            _assert_no_machine_paths(key_text)
+            if POSIX_ABSOLUTE_RE.search(key_text):
+                raise VizError("ABSOLUTE_PATH_OUTPUT", "An output string contains a machine absolute path; use case/output-relative paths")
+            _assert_copy_machine_paths(item, location + (key,))
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _assert_copy_machine_paths(item, location + (index,))
+    elif isinstance(value, str):
+        is_acceptance_pointer = (
+            len(location) == 4
+            and location[0] == "acceptance"
+            and location[1] == "requirements"
+            and isinstance(location[2], int)
+            and location[3] == "pointer"
+        )
+        if is_acceptance_pointer:
+            return  # RFC 6901 syntax, not a filesystem path; compiler validates it.
+        _assert_no_machine_paths(value)
+        if POSIX_ABSOLUTE_RE.search(value):
+            raise VizError("ABSOLUTE_PATH_OUTPUT", "An output string contains a machine absolute path; use case/output-relative paths")
+
+
+def _assert_reproduction_publication_inputs(spec: dict[str, Any], contract: OutputContract) -> None:
+    """Validate structured inputs before their byte-exact public copies exist.
+
+    Source snapshots are the explicit exception and remain byte-exact scientific
+    data.  Spec/contract copies cannot be sanitized after the fact without
+    breaking their input hash binding, so unsafe values block before staging.
+    """
+    _assert_copy_machine_paths(spec)
+    if contract.raw is not None:
+        _assert_copy_machine_paths(contract.raw)
 
 
 def _case_relative_file(case_path: Path, supplied: Any, label: str) -> tuple[Path, str]:
@@ -251,10 +360,55 @@ def _safe_output_relative(value: Any, label: str) -> str:
         raise VizError("OUTPUT_PATH", f"{label} must be a nonempty POSIX relative path")
     if value.startswith("/") or PureWindowsPath(value).is_absolute() or re.match(r"^[A-Za-z]:", value):
         raise VizError("OUTPUT_PATH", f"{label} must be relative to output")
-    path = Path(value)
-    if any(part in ("", ".", "..") for part in path.parts):
+    # Compile one platform-independent public identity before Path or the host
+    # filesystem can normalize it.  In particular, a colon in *any* component
+    # is forbidden: on NTFS it can select an alternate data stream of another
+    # public artifact rather than the spelled base file.  Do not include the
+    # supplied value in diagnostics; it may itself contain private information.
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
         raise VizError("PATH_ESCAPE", f"{label} contains an unsafe path component")
-    return path.as_posix()
+    for part in parts:
+        if ":" in part:
+            raise VizError(
+                "OUTPUT_PATH",
+                f"{label} contains ':' in a path component; ADS/drive-like identities are not portable output paths",
+            )
+        if part.endswith((".", " ")):
+            raise VizError("OUTPUT_PATH", f"{label} contains a component with a trailing dot or space")
+        if any(ord(character) < 32 or character in '<>"|?*' for character in part):
+            raise VizError(
+                "OUTPUT_PATH",
+                f"{label} contains a control character or Windows-forbidden path character",
+            )
+        # Windows reserves these device names even with an extension.  Trimming
+        # spaces before the first dot also rejects spellings such as `NUL .txt`;
+        # trailing dots/spaces on the complete component were rejected above.
+        windows_stem = part.split(".", 1)[0].rstrip(" ").casefold()
+        if windows_stem in _WINDOWS_DEVICE_NAMES:
+            raise VizError("OUTPUT_PATH", f"{label} contains a reserved Windows device-name component")
+    normalized = Path(value).as_posix()
+    reserved = _BUILTIN_OUTPUT_BY_CASEFOLD.get(normalized.casefold())
+    if reserved is not None and normalized != reserved:
+        raise VizError(
+            "REQUIREMENTS_INVALID",
+            f"{label} must use the exact reserved built-in artifact spelling {reserved!r}",
+        )
+    return normalized
+
+
+def _assert_no_casefold_path_conflicts(paths: Iterable[str], code: str, label: str) -> None:
+    """Reject distinct spellings of one portable, case-insensitive identity."""
+    seen: dict[str, str] = {}
+    for path in paths:
+        identity = path.casefold()
+        previous = seen.get(identity)
+        if previous is not None and previous != path:
+            raise VizError(
+                code,
+                f"{label} contains case-insensitive path identities with conflicting spelling; use exact reserved/generated names",
+            )
+        seen[identity] = path
 
 
 def _output_file(output: Path, relative: Any, label: str, must_exist: bool = True) -> tuple[Path, str]:
@@ -594,12 +748,49 @@ def _axis(mapping: Any, label: str, require_stat: bool = False) -> dict[str, Any
     return result
 
 
-def _group(mapping: Any, label: str) -> dict[str, str] | None:
+def _group(mapping: Any, label: str) -> dict[str, Any] | None:
     if mapping is None:
         return None
     group = _require_mapping(mapping, label)
     column = _column(group, label)
-    return {"column": column, "label": _nonempty_string(group.get("label", column), f"{label}.label")}
+    result: dict[str, Any] = {
+        "column": column,
+        "label": _nonempty_string(group.get("label", column), f"{label}.label"),
+    }
+    if "order" in group:
+        order = group["order"]
+        if not isinstance(order, list) or not order:
+            raise VizError("CATEGORY_ORDER", f"{label}.order must be a nonempty array of unique, nonempty strings")
+        if any(not isinstance(item, str) or not item.strip() for item in order):
+            raise VizError("CATEGORY_ORDER", f"{label}.order must contain only nonempty strings; blank items and other JSON types are invalid")
+        if len(set(order)) != len(order):
+            raise VizError("CATEGORY_ORDER", f"{label}.order contains duplicate categories: {order!r}")
+        result["order"] = copy.deepcopy(order)
+    return result
+
+
+def _ordered_categories(
+    observed: list[str], mapping: dict[str, Any] | None, figure_id: str, label: str
+) -> list[str]:
+    """Apply a declared order only to the exact post-filter observed set.
+
+    The no-order branch deliberately returns the historical sorted list without
+    adding mapping or output fields, preserving every legacy output byte.
+    """
+    if mapping is None or "order" not in mapping:
+        return observed
+    declared = mapping["order"]
+    observed_set = set(observed)
+    declared_set = set(declared)
+    missing = [name for name in observed if name not in declared_set]
+    extra = [name for name in declared if name not in observed_set]
+    if missing or extra or len(observed) != len(declared):
+        raise VizError(
+            "CATEGORY_ORDER",
+            f"Figure {figure_id} {label}.order must exactly match observed categories after explicit filters "
+            f"and authorized invalid-value exclusions; missing={missing!r}, extra={extra!r}, observed={observed!r}",
+        )
+    return list(declared)
 
 
 def _axis_label(axis: dict[str, Any]) -> str:
@@ -731,8 +922,10 @@ def _validate_category_budget(
         )
 
 
-def _style_mapping(groups: Iterable[str]) -> dict[str, dict[str, Any]]:
-    names = sorted(str(item) for item in groups)
+def _style_mapping(groups: Iterable[str], preserve_order: bool = False) -> dict[str, dict[str, Any]]:
+    # Historical callers retain alphabetical assignment.  An explicit declared
+    # order instead controls color/marker/linestyle assignment as one sequence.
+    names = [str(item) for item in groups] if preserve_order else sorted(str(item) for item in groups)
     if len(names) > len(PALETTE) * len(MARKERS):
         raise VizError("TOO_MANY_GROUPS", f"At most {len(PALETTE) * len(MARKERS)} groups can receive unique redundant encodings")
     result: dict[str, dict[str, Any]] = {}
@@ -1050,13 +1243,15 @@ def _srgb_relative_luminance(rgb: Iterable[float]) -> float:
 
 
 def _heatmap_annotation_style(r: float) -> dict[str, Any]:
-    """Use the actual rendered coolwarm sRGB cell color to select black/white text."""
+    """Use the actual rendered cividis sRGB cell color to select black/white text."""
     value = float(r)
     if not math.isfinite(value) or not -1 <= value <= 1:
         raise VizError("NUMERIC_INVALID", "Heatmap annotation color requires a finite Pearson r in [-1, 1]")
     color_scale_position = (value + 1.0) / 2.0
-    rgba = matplotlib.colormaps[HEATMAP_CMAP_NAME](color_scale_position)
-    background_srgb = [float(item) for item in rgba[:3]]
+    # Match ScalarMappable's actual 8-bit export path instead of computing
+    # contrast from unquantized colormap floats.
+    rgba8 = matplotlib.colormaps[HEATMAP_CMAP_NAME](color_scale_position, bytes=True)
+    background_srgb = [float(item) / 255.0 for item in rgba8[:3]]
     luminance = _srgb_relative_luminance(background_srgb)
     black_contrast = (luminance + 0.05) / 0.05
     white_contrast = 1.05 / (luminance + 0.05)
@@ -1209,11 +1404,17 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
             raise VizError("SPEC_FIELD", f"figures.{figure_id}.sort_x must be boolean")
         if sort_x:
             valid = sorted(valid, key=lambda row: (x_raw_to_plotted[row.row_id], row.row_id))
-        names = _group_names(valid, group)
+        names = _ordered_categories(_group_names(valid, group), group, figure_id, "group")
         if group:
             _validate_category_budget(prepared["figure_id"], prepared["export"], names, "group encoding")
-        styles = _style_mapping([] if names == ["__all__"] else names)
-        if names == ["__all__"]:
+        # Grouping state comes from the mapping, never from a user-representable
+        # category string.  The legacy "__all__" key is confined to ungrouped data.
+        grouped = group is not None
+        styles = _style_mapping(
+            names if grouped else [],
+            preserve_order=bool(group and "order" in group),
+        )
+        if not grouped:
             styles = {"__all__": {"color": PALETTE[0], "marker": MARKERS[0], "linestyle": LINESTYLES[0]}}
         categories = list(dict.fromkeys(str(row.values.get(x["column"])) for row in valid)) if kind == "line" and x_type == "category" else []
         if kind == "line" and x_type == "category":
@@ -1227,7 +1428,7 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
                 "element_type": "scatter_point" if kind == "scatter" else "line_vertex",
                 "source_row_id": row.row_id,
                 "file_line": row.file_line,
-                "group": None if name == "__all__" else name,
+                "group": name if grouped else None,
                 "raw_x": _raw(row.values.get(x["column"])),
                 "raw_y": _raw(row.values.get(y["column"])),
                 "plotted_x": float(x_raw_to_plotted[row.row_id]),
@@ -1240,8 +1441,8 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
             "point_count": len(points),
             "groups": [
                 {
-                    "category": "All" if name == "__all__" else name,
-                    "n": sum(1 for point in points if (point["group"] or "__all__") == name),
+                    "category": name if grouped else "All",
+                    "n": sum(1 for point in points if (point["group"] if grouped else "__all__") == name),
                 }
                 for name in names
             ],
@@ -1303,7 +1504,12 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
             # categorical value column and never coerces that column to numeric.
             valid, invalid_exclusions = _exclude_categorical(filtered, [value["column"]], figure_id, allow_exclude)
             numeric = {}
-        categories = sorted({str(row.values[category["column"]]) for row in valid})
+        categories = _ordered_categories(
+            sorted({str(row.values[category["column"]]) for row in valid}),
+            category,
+            figure_id,
+            "category",
+        )
         if not categories:
             raise VizError("NO_DATA", f"Bar figure {figure_id} has no valid groups")
         _validate_category_budget(figure_id, prepared["export"], categories, "bar categories")
@@ -1491,11 +1697,17 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
         if not isinstance(method, str) or not method:
             raise VizError("PERCENTILE_METHOD", f"Boxplot {figure_id} percentile_method must be a nonempty string")
         whisker = _finite_number(figure.get("whisker_iqr_multiplier", 1.5), f"figures.{figure_id}.whisker_iqr_multiplier", 0)
-        names = _group_names(valid, group)
+        names = _ordered_categories(_group_names(valid, group), group, figure_id, "group")
         if group:
             _validate_category_budget(prepared["figure_id"], prepared["export"], names, "group encoding")
-        styles = _style_mapping([] if names == ["__all__"] else names)
-        if names == ["__all__"]:
+        # Grouping state comes from the mapping, never from a user-representable
+        # category string.  The legacy "__all__" key is confined to ungrouped data.
+        grouped = group is not None
+        styles = _style_mapping(
+            names if grouped else [],
+            preserve_order=bool(group and "order" in group),
+        )
+        if not grouped:
             styles = {"__all__": {"color": PALETTE[0], "marker": MARKERS[0], "linestyle": LINESTYLES[0]}}
         boxes: list[dict[str, Any]] = []
         elements: list[dict[str, Any]] = []
@@ -1519,7 +1731,7 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
             box = {
                 "element_id": f"box-{index + 1:06d}",
                 "element_type": "box_summary",
-                "group": None if name == "__all__" else name,
+                "group": name if grouped else None,
                 "x": float(index + 1),
                 "n": int(array.size),
                 "q1": q1,
@@ -1543,7 +1755,7 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
                     {
                         "element_id": f"box-{index + 1:06d}-outlier-{outlier_index:06d}",
                         "element_type": "box_outlier",
-                        "group": None if name == "__all__" else name,
+                        "group": name if grouped else None,
                         "source_row_id": row.row_id,
                         "file_line": row.file_line,
                         "raw_value": _raw(row.values.get(value["column"])),
@@ -1690,7 +1902,7 @@ def prepare_figure(figure: dict[str, Any], index: int, table: Table) -> dict[str
         "method": "Pearson product-moment correlation",
         "pairwise_complete": True,
         "cmap": HEATMAP_CMAP_NAME,
-        "annotation_contrast_method": "sRGB relative luminance; select the larger of black/white contrast for each actual coolwarm cell",
+        "annotation_contrast_method": "sRGB relative luminance; select the larger of black/white contrast for each actual cividis cell",
         "min_contrast_ratio": min(cell["contrast_ratio"] for cell in cells),
         "cells": cells,
     }
@@ -2006,32 +2218,60 @@ def _place_group_legend(
     prepared: dict[str, Any],
     data_artists: list[Any],
 ) -> tuple[Any, dict[str, Any]]:
-    """Choose the least-colliding corner using measured display geometry."""
+    """Use a collision-free corner, or a measured outside-axes fallback.
+
+    Unlike V2, a least-colliding inside corner is not accepted when every
+    corner intersects data.  The two outside alternatives participate in
+    constrained layout and are checked against both data and canvas bounds.
+    """
+    # A preceding outside fallback changes the axes rectangle.  Remove it
+    # before collecting a new, internally consistent set of measurements.
+    previous = ax.get_legend()
+    if previous is not None:
+        previous.remove()
+    active = getattr(fig, "_layout_lab_active_legend", None)
+    if active is not None:
+        active.remove()
+        fig._layout_lab_active_legend = None
     fig.canvas.draw()
     clearance_px = max(
         1.0,
-        # Reserve 0.75 em around each marker/segment: a marker merely touching
-        # a title's bounding box is still visually confusable with its handle.
         float(prepared["export"]["min_font_pt"]) * float(fig.dpi) / 72.0 * 0.75,
     )
-    markers: list[Any] = []
-    segments: list[Any] = []
-    for artist in data_artists:
-        if prepared["kind"] == "scatter":
-            markers.extend(_scatter_marker_bounds(artist, clearance_px, float(fig.dpi)))
-        else:
-            artist_markers, artist_segments = _line_data_bounds(artist, clearance_px, float(fig.dpi))
-            markers.extend(artist_markers)
-            segments.extend(artist_segments)
 
+    def data_bounds() -> tuple[list[Any], list[Any]]:
+        markers: list[Any] = []
+        segments: list[Any] = []
+        for artist in data_artists:
+            if prepared["kind"] == "scatter":
+                markers.extend(_scatter_marker_bounds(artist, clearance_px, float(fig.dpi)))
+            else:
+                artist_markers, artist_segments = _line_data_bounds(artist, clearance_px, float(fig.dpi))
+                markers.extend(artist_markers)
+                segments.extend(artist_segments)
+        return markers, segments
+
+    # Matplotlib's automatic discovery silently drops labels beginning with
+    # "_".  Preserve the historical path for ordinary labels, but bind explicit
+    # artists/labels when a legal category (including "__all__") needs it.
+    artist_labels = [str(artist.get_label()) for artist in data_artists]
+    explicit_labels = any(label.startswith("_") for label in artist_labels)
+
+    def make_legend(location: str) -> Any:
+        if location.startswith("outside "):
+            if explicit_labels:
+                handles, labels = data_artists, artist_labels
+            else:
+                handles, labels = ax.get_legend_handles_labels()
+            return fig.legend(handles=handles, labels=labels, title=prepared["group"]["label"], frameon=False, loc=location)
+        if explicit_labels:
+            return ax.legend(handles=data_artists, labels=artist_labels, title=prepared["group"]["label"], frameon=False, loc=location)
+        return ax.legend(title=prepared["group"]["label"], frameon=False, loc=location)
+
+    markers, segments = data_bounds()
     candidates = []
     for location in _LEGEND_LOCATIONS:
-        legend = ax.legend(
-            title=prepared["group"]["label"],
-            frameon=False,
-            loc=location,
-        )
-        # An inside legend must not move the axes between candidate measurements.
+        legend = make_legend(location)
         legend.set_in_layout(False)
         fig.canvas.draw()
         legend_bbox = legend.get_window_extent(fig.canvas.get_renderer())
@@ -2039,32 +2279,304 @@ def _place_group_legend(
         candidates.append({"location": location, "legend_bbox_display_px": _bbox_extents(legend_bbox), **score})
         legend.remove()
 
-    selected = min(
+    selected_inside = min(
         enumerate(candidates),
         key=lambda item: (
             item[1]["collision_count"],
             item[1]["collision_area_px2"],
-            item[0],  # stable declared corner order breaks every exact tie
+            item[0],
         ),
     )[1]
-    legend = ax.legend(
-        title=prepared["group"]["label"],
-        frameon=False,
-        loc=selected["location"],
-    )
-    legend.set_in_layout(False)
+    selected = selected_inside
+    outside_candidates: list[dict[str, Any]] = []
+    fallback_used = selected_inside["collision_count"] > 0
+    if fallback_used:
+        for order, location in enumerate(("outside lower center", "outside center right")):
+            legend = make_legend(location)
+            # Outside legends must reserve space rather than being painted over
+            # the data or beyond the fixed canvas.
+            legend.set_in_layout(True)
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            legend_bbox = legend.get_window_extent(renderer)
+            current_markers, current_segments = data_bounds()
+            score = _legend_collision_score(legend_bbox, current_markers, current_segments)
+            margin_px = max(1.0, float(fig.dpi) / 300.0)
+            clipped = (
+                float(legend_bbox.x0) < float(fig.bbox.x0) + margin_px
+                or float(legend_bbox.y0) < float(fig.bbox.y0) + margin_px
+                or float(legend_bbox.x1) > float(fig.bbox.x1) - margin_px
+                or float(legend_bbox.y1) > float(fig.bbox.y1) - margin_px
+            )
+            axes_bbox = ax.bbox
+            candidate = {
+                "location": location,
+                "order": order,
+                "legend_bbox_display_px": _bbox_extents(legend_bbox),
+                "axes_bbox_display_px": _bbox_extents(axes_bbox),
+                "axes_area_px2": float(axes_bbox.width * axes_bbox.height),
+                "legend_clipped": clipped,
+                **score,
+            }
+            outside_candidates.append(candidate)
+            legend.remove()
+            viable = (
+                not candidate["legend_clipped"]
+                and candidate["collision_count"] == 0
+                and candidate["axes_bbox_display_px"][2] - candidate["axes_bbox_display_px"][0] > 0.20 * fig.bbox.width
+                and candidate["axes_bbox_display_px"][3] - candidate["axes_bbox_display_px"][1] > 0.20 * fig.bbox.height
+            )
+            if viable:
+                selected = candidate
+                break
+        else:
+            raise VizError(
+                "LAYOUT_LEGEND_UNFITTABLE",
+                f"Figure {prepared['figure_id']} has data collisions at all four inside corners and no collision-free outside legend fits the fixed canvas",
+            )
+
+    legend = make_legend(selected["location"])
+    legend.set_in_layout(fallback_used)
+    fig._layout_lab_active_legend = legend
     fig.canvas.draw()
+    final_markers, final_segments = data_bounds()
+    final_bbox = legend.get_window_extent(fig.canvas.get_renderer())
+    final_score = _legend_collision_score(final_bbox, final_markers, final_segments)
     evidence = {
-        "strategy": "minimum measured display-space collision count, then overlap area, over four corners; declared order breaks ties",
+        "strategy": "collision-free measured corner when available; otherwise first viable measured outside bottom/right fallback in declared order",
         "selected_location": selected["location"],
-        "selected_collision_count": selected["collision_count"],
-        "selected_collision_area_px2": selected["collision_area_px2"],
-        "marker_count": len(markers),
-        "line_segment_count": len(segments),
+        "selected_collision_count": final_score["collision_count"],
+        "selected_collision_area_px2": final_score["collision_area_px2"],
+        "marker_count": len(final_markers),
+        "line_segment_count": len(final_segments),
         "data_clearance_px": clearance_px,
+        "fallback_used": fallback_used,
+        "fallback_reason": "all four inside corners intersect data" if fallback_used else None,
         "candidates": candidates,
+        "outside_candidates": outside_candidates,
+        "selected_legend_bbox_display_px": _bbox_extents(final_bbox),
+        "selected_axes_bbox_display_px": _bbox_extents(ax.bbox),
     }
+    if final_score["collision_count"]:
+        raise VizError("LAYOUT_LEGEND_COLLISION", f"Figure {prepared['figure_id']} selected legend still intersects measured data")
     return legend, evidence
+
+
+def _text_width_px(renderer: Any, artist: Any, value: str) -> float:
+    """Measure unrotated text lines with the actual artist font properties."""
+    if not value:
+        return 0.0
+    return max(
+        float(renderer.get_text_width_height_descent(line or " ", artist.get_fontproperties(), False)[0])
+        for line in value.split("\n")
+    )
+
+
+def _wrap_artist_to_width(fig: Any, artist: Any, max_width_px: float, role: str, value: str | None = None) -> dict[str, Any]:
+    """Wrap without truncation, font reduction, or synthetic hyphen insertion."""
+    original = artist.get_text() if value is None else str(value)
+    if not math.isfinite(max_width_px) or max_width_px <= 1:
+        raise VizError("LAYOUT_TEXT_WIDTH", f"No positive measured width is available for {role}")
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+
+    def width(text: str) -> float:
+        return _text_width_px(renderer, artist, text)
+
+    def split_token(token: str) -> tuple[list[str], str]:
+        """Split only an individually over-wide token, preserving every character."""
+        complete: list[str] = []
+        remaining = token
+        while remaining and width(remaining) > max_width_px:
+            low, high = 1, len(remaining)
+            while low < high:
+                middle = (low + high + 1) // 2
+                if width(remaining[:middle]) <= max_width_px:
+                    low = middle
+                else:
+                    high = middle - 1
+            if low == len(remaining):
+                break
+            complete.append(remaining[:low])
+            remaining = remaining[low:]
+        return complete, remaining
+
+    wrapped_lines: list[str] = []
+    for source_line in original.split("\n"):
+        words = source_line.split()
+        if not words:
+            wrapped_lines.append("")
+            continue
+        current = ""
+        for original_word in words:
+            word = original_word
+            if current and width(current + " " + word) <= max_width_px:
+                current += " " + word
+                continue
+            if current:
+                wrapped_lines.append(current)
+                current = ""
+            pieces, remainder = split_token(word)
+            wrapped_lines.extend(pieces)
+            current = remainder
+        if current:
+            wrapped_lines.append(current)
+    wrapped = "\n".join(wrapped_lines)
+    if "".join(wrapped.split()) != "".join(original.split()):
+        raise VizError("LAYOUT_TEXT_CHANGED", f"Measured wrapping changed non-whitespace text for {role}")
+    artist.set_text(wrapped)
+    return {
+        "role": role,
+        "original_text": original,
+        "wrapped_text": wrapped,
+        "max_width_px": float(max_width_px),
+        "line_count": len(wrapped_lines),
+        "max_line_width_px": width(wrapped),
+        "font_size_pt": float(artist.get_fontsize()),
+        "changed": wrapped != original,
+    }
+
+
+def _apply_controlled_wrapping(
+    fig: Any,
+    ax: Any,
+    prepared: dict[str, Any],
+    force_heatmap: bool = False,
+) -> list[dict[str, Any]]:
+    """Wrap semantic text blocks independently using actual display widths."""
+    is_heatmap = prepared["kind"] == "heatmap"
+    if float(prepared["export"]["placement_width_in"]) > 4.0 and not (is_heatmap and force_heatmap):
+        return []
+    engine = fig.get_layout_engine()
+    records: list[dict[str, Any]] = []
+    original_xlabel = ax.xaxis.label.get_text()
+    original_ylabel = ax.yaxis.label.get_text()
+    original_heat_labels = [_axis_label(item) for item in prepared["variables"]] if prepared["kind"] == "heatmap" else []
+
+    def wrap_heat_ticks(x_budget: float, y_budget: float, role_suffix: str, keep_records: bool) -> None:
+        wrapped_x = []
+        for index, item in enumerate(ax.get_xticklabels()):
+            record = _wrap_artist_to_width(fig, item, x_budget, f"heatmap-x-tick-{index}{role_suffix}", original_heat_labels[index])
+            wrapped_x.append(record["wrapped_text"])
+            if keep_records:
+                records.append(record)
+        # FixedFormatter recreates tick Text values on every draw.  Updating
+        # the formatter is essential; Text.set_text() alone is transient.
+        ax.set_xticks(range(len(wrapped_x)), wrapped_x)
+        wrapped_y = []
+        for index, item in enumerate(ax.get_yticklabels()):
+            record = _wrap_artist_to_width(fig, item, y_budget, f"heatmap-y-tick-{index}{role_suffix}", original_heat_labels[index])
+            wrapped_y.append(record["wrapped_text"])
+            if keep_records:
+                records.append(record)
+        ax.set_yticks(range(len(wrapped_y)), wrapped_y)
+        fig.canvas.draw()
+
+    # Measure against a stable, unshrunk axes rectangle.  Otherwise the first
+    # constrained-layout draw with an unwrapped long label can create a tiny
+    # axes and force an unnecessarily tall, over-wrapped result.
+    fig.set_layout_engine(None)
+    try:
+        fig.canvas.draw()
+        # An axes-centered title can remain off-canvas even when its width is
+        # below the figure width, because y labels and colorbars shift the axes.
+        # A constrained-layout suptitle has a stable figure-centered anchor.
+        title_size = ax.title.get_fontsize()
+        title_weight = ax.title.get_fontweight()
+        ax.set_title("")
+        title = fig.suptitle(prepared["title"], fontsize=title_size, fontweight=title_weight)
+        title_record = _wrap_artist_to_width(fig, title, float(fig.bbox.width) * 0.94, "title", prepared["title"])
+        records.append(title_record)
+        wrapped_title = title.get_text()
+        subtitle = prepared["plot_data"].get("subtitle", "")
+        if subtitle:
+            subtitle_record = _wrap_artist_to_width(fig, title, float(fig.bbox.width) * 0.94, "subtitle", subtitle)
+            records.append(subtitle_record)
+            title.set_text(wrapped_title + "\n" + subtitle_record["wrapped_text"])
+        else:
+            title.set_text(wrapped_title)
+
+        if prepared["kind"] != "heatmap":
+            if original_xlabel:
+                _wrap_artist_to_width(fig, ax.xaxis.label, float(ax.bbox.width) * 0.90, "x-axis-label-provisional", original_xlabel)
+            if original_ylabel:
+                _wrap_artist_to_width(fig, ax.yaxis.label, float(ax.bbox.height) * 0.85, "y-axis-label-provisional", original_ylabel)
+        else:
+            # The 0.62 provisional factor reserves room for the colorbar before
+            # constrained layout has measured the fully wrapped decorations.
+            provisional = float(ax.bbox.width) / max(1, len(original_heat_labels)) * 0.62
+            wrap_heat_ticks(provisional, float(fig.bbox.width) * 0.26, "-provisional", False)
+    finally:
+        fig.set_layout_engine(engine)
+        fig.canvas.draw()
+
+    if prepared["kind"] != "heatmap":
+        if original_xlabel:
+            # Account for both the final axes width and its off-center position.
+            center = float(ax.bbox.x0 + ax.bbox.x1) / 2.0
+            centered = 2.0 * min(center - float(fig.bbox.x0) - 4.0, float(fig.bbox.x1) - 4.0 - center)
+            budget = max(2.0, min(float(ax.bbox.width) * 0.94, centered))
+            records.append(_wrap_artist_to_width(fig, ax.xaxis.label, budget, "x-axis-label", original_xlabel))
+        if original_ylabel:
+            center = float(ax.bbox.y0 + ax.bbox.y1) / 2.0
+            centered = 2.0 * min(center - float(fig.bbox.y0) - 4.0, float(fig.bbox.y1) - 4.0 - center)
+            budget = max(2.0, min(float(ax.bbox.height) * 0.90, centered))
+            records.append(_wrap_artist_to_width(fig, ax.yaxis.label, budget, "y-axis-label", original_ylabel))
+        fig.canvas.draw()
+    else:
+        budget = float(ax.bbox.width) / max(1, len(original_heat_labels)) * 0.90
+        # Horizontal y-tick labels can use a dedicated left-margin budget;
+        # forcing them into one cell width causes excessive vertical stacking.
+        wrap_heat_ticks(budget, float(fig.bbox.width) * 0.28, "", True)
+    return records
+
+
+def _heatmap_tick_overlap_evidence(ax: Any) -> dict[str, Any]:
+    """Measure adjacent heatmap tick-label collisions after final layout."""
+    renderer = ax.figure.canvas.get_renderer()
+    result: dict[str, Any] = {}
+    for name, labels in (("x", ax.get_xticklabels()), ("y", ax.get_yticklabels())):
+        visible = [item for item in labels if item.get_visible() and item.get_text().strip()]
+        boxes = [(item.get_text(), item.get_window_extent(renderer)) for item in visible]
+        collisions = []
+        for index, ((left_text, left), (right_text, right)) in enumerate(zip(boxes[:-1], boxes[1:])):
+            area = _intersection_area(left, right)
+            if area > 0:
+                collisions.append({"indices": [index, index + 1], "texts": [left_text, right_text], "area_px2": area})
+        result[name] = {"label_count": len(boxes), "collision_count": len(collisions), "collisions": collisions}
+    result["collision_count"] = result["x"]["collision_count"] + result["y"]["collision_count"]
+    return result
+
+
+def _heatmap_annotation_evidence(ax: Any, artists: list[Any]) -> dict[str, Any]:
+    """Verify that every cell annotation stays inside its own data cell."""
+    renderer = ax.figure.canvas.get_renderer()
+    records = []
+    for artist in artists:
+        x, y = (float(value) for value in artist.get_position())
+        corners = ax.transData.transform([(x - 0.5, y - 0.5), (x + 0.5, y + 0.5)])
+        cell = mtransforms.Bbox.from_extents(
+            float(min(corners[:, 0])), float(min(corners[:, 1])),
+            float(max(corners[:, 0])), float(max(corners[:, 1])),
+        )
+        text = artist.get_window_extent(renderer)
+        overflow = {
+            "left": max(0.0, float(cell.x0 - text.x0)),
+            "bottom": max(0.0, float(cell.y0 - text.y0)),
+            "right": max(0.0, float(text.x1 - cell.x1)),
+            "top": max(0.0, float(text.y1 - cell.y1)),
+        }
+        records.append({
+            "text": artist.get_text(),
+            "cell_row": y,
+            "cell_column": x,
+            "cell_bbox_display_px": _bbox_extents(cell),
+            "text_bbox_display_px": _bbox_extents(text),
+            "overflow_px": overflow,
+            "fits_cell": all(value <= 0.5 for value in overflow.values()),
+        })
+    failures = [item for item in records if not item["fits_cell"]]
+    return {"annotation_count": len(records), "overflow_count": len(failures), "overflow": failures, "annotations": records}
 
 
 def _text_bounds_snapshot(fig: Any, margin_px: float) -> dict[str, Any]:
@@ -2191,6 +2703,10 @@ def _fit_text_to_figure(
     )
 
 
+class _HeatmapRecoveryRequested(Exception):
+    """Request one clean rebuild for recoverable ordinary-wide heatmap layout."""
+
+
 def _finalize_layout(
     fig: Any,
     ax: Any,
@@ -2198,13 +2714,30 @@ def _finalize_layout(
     data_artists: list[Any],
 ) -> dict[str, Any]:
     rect: Iterable[float] = (0.0, 0.0, 1.0, 1.0)
+    heatmap_recovery = bool(getattr(fig, "_scientific_viz_heatmap_recovery", False))
+    wrapping = _apply_controlled_wrapping(fig, ax, prepared, force_heatmap=heatmap_recovery)
     legend_evidence = None
     total_iterations = 0
     initial_clipped_text: list[dict[str, Any]] | None = None
     snapshot = None
     needs_legend = prepared["kind"] in {"scatter", "line"} and bool(prepared["group"])
+    wide_heatmap_wrapping = heatmap_recovery
     for _ in range(3):
-        text_layout, _ = _fit_text_to_figure(fig, prepared["figure_id"], rect)
+        try:
+            text_layout, _ = _fit_text_to_figure(fig, prepared["figure_id"], rect)
+        except VizError as exc:
+            # An unwrapped ordinary-wide heatmap can exhaust text fitting before
+            # final tick-collision measurement.  Route only that early clipping
+            # failure through the same single clean recovery; narrow, recovered,
+            # non-heatmap and unrelated errors retain their original behavior.
+            if (
+                exc.code == "LAYOUT_CLIPPED"
+                and prepared["kind"] == "heatmap"
+                and float(prepared["export"]["placement_width_in"]) > 4.0
+                and not wide_heatmap_wrapping
+            ):
+                raise _HeatmapRecoveryRequested(prepared["figure_id"]) from exc
+            raise
         if initial_clipped_text is None:
             initial_clipped_text = text_layout["initial_clipped_text"]
         rect = text_layout["rect"]
@@ -2213,11 +2746,52 @@ def _finalize_layout(
             _, legend_evidence = _place_group_legend(fig, ax, prepared, data_artists)
         snapshot = _text_bounds_snapshot(fig, max(1.0, float(fig.dpi) / 300.0))
         if not snapshot["clipped_count"]:
+            is_heatmap = prepared["kind"] == "heatmap"
+            tick_overlap = _heatmap_tick_overlap_evidence(ax) if is_heatmap else None
+            if tick_overlap and tick_overlap["collision_count"]:
+                # The historical first pass is retained byte-for-byte when it
+                # has no collision.  A real collision must not activate the
+                # measured wrapper on axes already shrunk by the unwrapped
+                # labels: those provisional dimensions can cause per-character
+                # wrapping and reject an otherwise feasible fixed canvas.
+                # Abort this unexported figure and let public render_figure
+                # rebuild the artists once from their unchanged prepared data.
+                if (
+                    float(prepared["export"]["placement_width_in"]) > 4.0
+                    and not wide_heatmap_wrapping
+                ):
+                    raise _HeatmapRecoveryRequested(prepared["figure_id"])
+                raise VizError(
+                    "LAYOUT_TICK_COLLISION",
+                    f"Figure {prepared['figure_id']} wrapped heatmap tick labels still overlap: {tick_overlap}",
+                )
+            cell_annotations = _heatmap_annotation_evidence(ax, data_artists) if is_heatmap else None
+            if cell_annotations and cell_annotations["overflow_count"]:
+                examples = "; ".join(f"{item['text']!r}: {item['overflow_px']}" for item in cell_annotations["overflow"][:3])
+                raise VizError("LAYOUT_CELL_TEXT_OVERFLOW", f"Figure {prepared['figure_id']} cell annotations exceed their cells at the unchanged font size: {examples}")
+            legend = getattr(fig, "_layout_lab_active_legend", None) or ax.get_legend()
+            if legend is not None:
+                legend_bbox = legend.get_window_extent(fig.canvas.get_renderer())
+                margin_px = max(1.0, float(fig.dpi) / 300.0)
+                if (
+                    legend_bbox.x0 < fig.bbox.x0 + margin_px
+                    or legend_bbox.y0 < fig.bbox.y0 + margin_px
+                    or legend_bbox.x1 > fig.bbox.x1 - margin_px
+                    or legend_bbox.y1 > fig.bbox.y1 - margin_px
+                ):
+                    raise VizError("LAYOUT_CLIPPED", f"Figure {prepared['figure_id']} legend extends outside the fixed canvas")
+            font_sizes = sorted({float(item.get_fontsize()) for item in fig.findobj(match=mtext.Text) if item.get_visible() and item.get_text().strip()})
             return {
                 "layout_iterations": total_iterations,
                 "layout_rect": list(rect),
                 "initial_clipped_text": initial_clipped_text,
                 "legend": legend_evidence,
+                "text_wrapping": wrapping,
+                "heatmap_tick_overlap": tick_overlap,
+                "heatmap_annotations": cell_annotations,
+                "axes_bbox_display_px": _bbox_extents(ax.bbox),
+                "font_sizes_pt": font_sizes,
+                "minimum_observed_font_pt": min(font_sizes) if font_sizes else None,
                 "text_bounds": snapshot,
             }
     assert snapshot is not None
@@ -2226,6 +2800,29 @@ def _finalize_layout(
 
 
 def render_figure(prepared: dict[str, Any], directory: Path) -> dict[str, dict[str, Any]]:
+    """Render through the public path, allowing one clean heatmap recovery."""
+    try:
+        return _render_figure_once(prepared, directory, heatmap_recovery=False)
+    except _HeatmapRecoveryRequested:
+        # No export occurs before final layout succeeds, so the failed historical
+        # pass cannot leave a partial figure.  The second and final attempt starts
+        # with fresh figure/axes artists and stable initial geometry.  Its forced
+        # wrapper is marked active, preventing another recovery request.
+        pass
+    try:
+        return _render_figure_once(prepared, directory, heatmap_recovery=True)
+    except _HeatmapRecoveryRequested as exc:
+        raise VizError(
+            "LAYOUT_CLIPPED",
+            f"Figure {prepared['figure_id']} heatmap layout did not converge after its single clean rebuild",
+        ) from exc
+
+
+def _render_figure_once(
+    prepared: dict[str, Any],
+    directory: Path,
+    heatmap_recovery: bool,
+) -> dict[str, dict[str, Any]]:
     export = prepared["export"]
     min_font = export["min_font_pt"]
     with plt.rc_context(
@@ -2252,17 +2849,26 @@ def render_figure(prepared: dict[str, Any], directory: Path) -> dict[str, dict[s
             constrained_layout=True,
             dpi=export["dpi"],
         )
+        # Private artist-local state keeps the public _finalize_layout signature
+        # unchanged for existing instrumentation and downstream callers.
+        fig._scientific_viz_heatmap_recovery = heatmap_recovery
         kind = prepared["kind"]
         data_artists: list[Any] = []
         if kind in {"scatter", "line"}:
             points = prepared["plot_data"]["points"]
-            groups = sorted({point["group"] or "__all__" for point in points})
+            # Style insertion order is the validated observed category order:
+            # historical alphabetical order without a declaration, or the exact
+            # declared order with one.  Filtering points never reorders points.
+            groups = list(prepared["styles"])
+            grouped = prepared["group"] is not None
             for name in groups:
-                selected = [point for point in points if (point["group"] or "__all__") == name]
+                selected = [point for point in points if (point["group"] if grouped else "__all__") == name]
                 xs = [point["plotted_x"] for point in selected]
                 ys = [point["plotted_y"] for point in selected]
                 style = prepared["styles"][name]
-                label = "All" if name == "__all__" and prepared["group"] else name
+                # Keep the historical ungrouped artist label and preserve every
+                # real grouped category verbatim, including a literal "__all__".
+                label = name
                 if kind == "scatter":
                     artist = ax.scatter(xs, ys, s=30, c=[style["color"]], marker=style["marker"], edgecolors="#222222", linewidths=0.35, alpha=prepared["plot_data"]["alpha"], label=label)
                 else:
@@ -2298,10 +2904,13 @@ def render_figure(prepared: dict[str, Any], directory: Path) -> dict[str, dict[s
             stats = []
             positions = []
             colors = []
+            grouped = prepared["group"] is not None
             for item in prepared["plot_data"]["boxes"]:
-                stats.append({"med": item["median"], "q1": item["q1"], "q3": item["q3"], "whislo": item["whisker_low"], "whishi": item["whisker_high"], "fliers": item["outliers"], "label": item["group"] or "All"})
+                label = item["group"] if grouped else "All"
+                style_name = item["group"] if grouped else "__all__"
+                stats.append({"med": item["median"], "q1": item["q1"], "q3": item["q3"], "whislo": item["whisker_low"], "whishi": item["whisker_high"], "fliers": item["outliers"], "label": label})
                 positions.append(item["x"])
-                colors.append(prepared["styles"][item["group"] or "__all__"]["color"])
+                colors.append(prepared["styles"][style_name]["color"])
             artists = ax.bxp(stats, positions=positions, widths=0.58, patch_artist=True, showfliers=True, manage_ticks=False)
             for patch, color in zip(artists["boxes"], colors):
                 patch.set_facecolor(color)
@@ -2315,21 +2924,34 @@ def render_figure(prepared: dict[str, Any], directory: Path) -> dict[str, dict[s
                 flier.set_markerfacecolor(color)
                 flier.set_markeredgecolor("#222222")
                 flier.set_markersize(4)
-            ax.set_xticks(positions, [item["group"] or "All" for item in prepared["plot_data"]["boxes"]])
+            ax.set_xticks(positions, [(item["group"] if grouped else "All") for item in prepared["plot_data"]["boxes"]])
             _set_axes(ax, prepared)
         else:  # heatmap
             matrix = np.asarray(prepared["plot_data"]["matrix"], dtype=float)
-            image = ax.imshow(matrix, cmap=HEATMAP_CMAP_NAME, vmin=-1, vmax=1, interpolation="nearest", aspect="equal")
+            narrow = float(export["placement_width_in"]) <= 4.0
+            # Equal square cells are useful at normal widths but can collapse a
+            # narrow matrix after labels/colorbar reserve their space.  The
+            # categorical row/column mapping is unchanged by aspect="auto".
+            image = ax.imshow(matrix, cmap=HEATMAP_CMAP_NAME, vmin=-1, vmax=1, interpolation="nearest", aspect="auto" if narrow else "equal")
             labels = [_axis_label(item) for item in prepared["variables"]]
             ax.set_xticks(range(len(labels)), labels)
             ax.set_yticks(range(len(labels)), labels)
             for cell in prepared["plot_data"]["cells"]:
-                text = f"r={cell['r']:.3f}"
+                # At narrow placement the subtitle and colorbar already define
+                # r.  Omitting the repeated prefix preserves every numeric value
+                # while avoiding cross-cell collisions at the unchanged 9 pt.
+                text = f"{cell['r']:.3f}" if narrow else f"r={cell['r']:.3f}"
                 if prepared["show_n"]:
                     text += f"\nn={cell['n']}"
-                ax.text(cell["column"], cell["row"], text, ha="center", va="center", fontsize=min_font, color=cell["text_color"])
-            colorbar = fig.colorbar(image, ax=ax, shrink=0.88)
-            colorbar.set_label("Pearson r", fontsize=min_font)
+                annotation = ax.text(cell["column"], cell["row"], text, ha="center", va="center", fontsize=min_font, color=cell["text_color"])
+                data_artists.append(annotation)
+            if narrow:
+                colorbar = fig.colorbar(image, ax=ax, orientation="horizontal", shrink=0.80, aspect=25)
+            else:
+                colorbar = fig.colorbar(image, ax=ax, shrink=0.88)
+            # Redundant direction text preserves the low-to-high reading in
+            # grayscale without adding signs to every already dense cell.
+            colorbar.set_label("Pearson r: dark=-1, light=+1", fontsize=min_font)
             colorbar.ax.tick_params(labelsize=min_font)
             colorbar.outline.set_linewidth(0.5)
         title = prepared["title"]
@@ -2379,13 +3001,69 @@ def render_figure(prepared: dict[str, Any], directory: Path) -> dict[str, dict[s
 
 
 SUPPORTED_SCHEMA_KEYS = {
-    "type", "required", "properties", "items", "enum", "const",
+    "type", "required", "properties", "items", "prefixItems", "enum", "const",
     "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
     "minLength", "maxLength", "minItems", "maxItems", "pattern",
     "additionalProperties",
     # Non-constraining annotations are safe and are not validation claims.
     "title", "description", "$schema", "$id", "examples", "default",
 }
+
+
+def _inspect_schema(
+    node: Any,
+    location: str,
+    invalid_code: str = "CONTRACT_UNSUPPORTED",
+    unsupported_code: str | None = None,
+) -> None:
+    """Recursively inspect the one shared, non-resolving JSON Schema subset."""
+    unsupported_code = unsupported_code or invalid_code
+    if not isinstance(node, dict):
+        raise VizError(invalid_code, f"Schema at {location} must be an object")
+    unsupported = sorted(set(node) - SUPPORTED_SCHEMA_KEYS)
+    if unsupported:
+        raise VizError(unsupported_code, f"Unsupported JSON Schema constraint(s) at {location}: {', '.join(unsupported)}")
+    if "type" in node:
+        types = node["type"] if isinstance(node["type"], list) else [node["type"]]
+        if not types or any(
+            not isinstance(item, str)
+            or item not in {"object", "array", "string", "number", "integer", "boolean", "null"}
+            for item in types
+        ):
+            raise VizError(invalid_code, f"Unsupported type at {location}")
+    if "required" in node and (not isinstance(node["required"], list) or not all(isinstance(item, str) for item in node["required"])):
+        raise VizError(invalid_code, f"required at {location} must be an array of strings")
+    if "properties" in node:
+        if not isinstance(node["properties"], dict):
+            raise VizError(invalid_code, f"properties at {location} must be an object")
+        for key, child in node["properties"].items():
+            _inspect_schema(child, f"{location}.properties.{key}", invalid_code, unsupported_code)
+    if "prefixItems" in node:
+        if not isinstance(node["prefixItems"], list):
+            raise VizError(invalid_code, f"prefixItems at {location} must be an array of schema objects")
+        for index, child in enumerate(node["prefixItems"]):
+            _inspect_schema(child, f"{location}.prefixItems[{index}]", invalid_code, unsupported_code)
+    if "items" in node:
+        _inspect_schema(node["items"], f"{location}.items", invalid_code, unsupported_code)
+    if isinstance(node.get("additionalProperties"), dict):
+        _inspect_schema(node["additionalProperties"], f"{location}.additionalProperties", invalid_code, unsupported_code)
+    elif "additionalProperties" in node and not isinstance(node["additionalProperties"], bool):
+        raise VizError(invalid_code, f"additionalProperties at {location} must be boolean or a schema")
+    for key in ("minLength", "maxLength", "minItems", "maxItems"):
+        if key in node and (isinstance(node[key], bool) or not isinstance(node[key], int) or node[key] < 0):
+            raise VizError(invalid_code, f"{key} at {location} must be a nonnegative integer")
+    for key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
+        if key in node and (isinstance(node[key], bool) or not isinstance(node[key], (int, float)) or not math.isfinite(float(node[key]))):
+            raise VizError(invalid_code, f"{key} at {location} must be a finite number")
+    if "pattern" in node:
+        if not isinstance(node["pattern"], str):
+            raise VizError(invalid_code, f"pattern at {location} must be a string")
+        try:
+            re.compile(node["pattern"])
+        except re.error as exc:
+            raise VizError(invalid_code, f"Invalid regex at {location}: {exc}") from exc
+    if "enum" in node and not isinstance(node["enum"], list):
+        raise VizError(invalid_code, f"enum at {location} must be an array")
 
 
 CONTRACT_WRAPPERS = ("schema", "result_schema", "result", "result.json", "result_json")
@@ -2415,6 +3093,9 @@ def output_contract(case_path: Path, case: dict[str, Any]) -> OutputContract:
     normalized_files = [_safe_output_relative(item, "required_files entry") for item in required_files]
     if len(set(normalized_files)) != len(normalized_files):
         raise VizError("CONTRACT_UNSUPPORTED", "output_contract.required_files must not contain duplicates")
+    _assert_no_casefold_path_conflicts(
+        normalized_files, "CONTRACT_UNSUPPORTED", "output_contract.required_files"
+    )
     wrappers = [key for key in CONTRACT_WRAPPERS if key in contract]
     if wrappers:
         first = contract[wrappers[0]]
@@ -2429,46 +3110,7 @@ def output_contract(case_path: Path, case: dict[str, Any]) -> OutputContract:
     if not isinstance(schema, dict):
         raise VizError("CONTRACT_UNSUPPORTED", "The result JSON Schema must be an object")
 
-    def inspect(node: Any, location: str) -> None:
-        if not isinstance(node, dict):
-            raise VizError("CONTRACT_UNSUPPORTED", f"Schema at {location} must be an object")
-        unsupported = sorted(set(node) - SUPPORTED_SCHEMA_KEYS)
-        if unsupported:
-            raise VizError("CONTRACT_UNSUPPORTED", f"Unsupported JSON Schema constraint(s) at {location}: {', '.join(unsupported)}")
-        if "type" in node:
-            types = node["type"] if isinstance(node["type"], list) else [node["type"]]
-            if not types or any(item not in {"object", "array", "string", "number", "integer", "boolean", "null"} for item in types):
-                raise VizError("CONTRACT_UNSUPPORTED", f"Unsupported type at {location}")
-        if "required" in node and (not isinstance(node["required"], list) or not all(isinstance(item, str) for item in node["required"])):
-            raise VizError("CONTRACT_UNSUPPORTED", f"required at {location} must be an array of strings")
-        if "properties" in node:
-            if not isinstance(node["properties"], dict):
-                raise VizError("CONTRACT_UNSUPPORTED", f"properties at {location} must be an object")
-            for key, child in node["properties"].items():
-                inspect(child, f"{location}.properties.{key}")
-        if "items" in node:
-            inspect(node["items"], f"{location}.items")
-        if isinstance(node.get("additionalProperties"), dict):
-            inspect(node["additionalProperties"], f"{location}.additionalProperties")
-        elif "additionalProperties" in node and not isinstance(node["additionalProperties"], bool):
-            raise VizError("CONTRACT_UNSUPPORTED", f"additionalProperties at {location} must be boolean or a schema")
-        for key in ("minLength", "maxLength", "minItems", "maxItems"):
-            if key in node and (isinstance(node[key], bool) or not isinstance(node[key], int) or node[key] < 0):
-                raise VizError("CONTRACT_UNSUPPORTED", f"{key} at {location} must be a nonnegative integer")
-        for key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
-            if key in node and (isinstance(node[key], bool) or not isinstance(node[key], (int, float)) or not math.isfinite(float(node[key]))):
-                raise VizError("CONTRACT_UNSUPPORTED", f"{key} at {location} must be a finite number")
-        if "pattern" in node:
-            if not isinstance(node["pattern"], str):
-                raise VizError("CONTRACT_UNSUPPORTED", f"pattern at {location} must be a string")
-            try:
-                re.compile(node["pattern"])
-            except re.error as exc:
-                raise VizError("CONTRACT_UNSUPPORTED", f"Invalid regex at {location}: {exc}") from exc
-        if "enum" in node and not isinstance(node["enum"], list):
-            raise VizError("CONTRACT_UNSUPPORTED", f"enum at {location} must be an array")
-
-    inspect(schema, "$")
+    _inspect_schema(schema, "$")
     return OutputContract(contract, schema, normalized_files, source_path, source_sha256, normalized)
 
 
@@ -2527,9 +3169,14 @@ def validate_schema(instance: Any, schema: dict[str, Any], location: str = "$") 
             errors.append(f"{location}: fewer than minItems {schema['minItems']}")
         if "maxItems" in schema and len(instance) > schema["maxItems"]:
             errors.append(f"{location}: more than maxItems {schema['maxItems']}")
+        prefix = schema.get("prefixItems", [])
+        for index, child_schema in enumerate(prefix):
+            if index < len(instance):
+                errors.extend(validate_schema(instance[index], child_schema, f"{location}[{index}]"))
         if "items" in schema:
             for index, item in enumerate(instance):
-                errors.extend(validate_schema(item, schema["items"], f"{location}[{index}]"))
+                if index >= len(prefix):
+                    errors.extend(validate_schema(item, schema["items"], f"{location}[{index}]"))
     if isinstance(instance, dict):
         for key in schema.get("required", []):
             if key not in instance:
@@ -2543,6 +3190,341 @@ def validate_schema(instance: Any, schema: dict[str, Any], location: str = "$") 
             elif isinstance(schema.get("additionalProperties"), dict):
                 errors.extend(validate_schema(item, schema["additionalProperties"], f"{location}.{key}"))
     return errors
+
+
+# ---------------------------------------------------------------------------
+# FigureSpec-bound task acceptance (read-only assertions)
+
+
+def _compile_acceptance(spec: dict[str, Any]) -> dict[str, Any]:
+    """Compile the deliberately small acceptance language without executing it."""
+    figures = spec.get("figures")
+    if not isinstance(figures, list) or not figures:
+        # Preserve the base FigureSpec error for an incomplete plan/render spec;
+        # sources-only execution remains available only through profile.
+        raise VizError("MISSING_FIELD", "spec.figures must be a nonempty array")
+    if "acceptance" not in spec:
+        raise VizError("REQUIREMENTS_MISSING", "A complete figures spec must contain acceptance")
+    acceptance = spec["acceptance"]
+    if not isinstance(acceptance, dict):
+        raise VizError("REQUIREMENTS_INVALID", "spec.acceptance must be an object")
+    unknown = sorted(set(acceptance) - {"version", "requirements"})
+    if unknown:
+        raise VizError("REQUIREMENTS_INVALID", "Unknown acceptance field(s): " + ", ".join(unknown))
+    if acceptance.get("version") != ACCEPTANCE_VERSION:
+        raise VizError("REQUIREMENTS_INVALID", f"acceptance.version must be {ACCEPTANCE_VERSION!r}")
+    requirements = acceptance.get("requirements")
+    if not isinstance(requirements, list) or not requirements:
+        raise VizError("REQUIREMENTS_INVALID", "acceptance.requirements must be a nonempty array")
+
+    declared_svg: set[str] = set()
+    for index, figure in enumerate(figures):
+        if not isinstance(figure, dict):
+            raise VizError("REQUIREMENTS_INVALID", f"figures[{index}] must be an object while compiling acceptance")
+        figure_id = figure.get("figure_id")
+        export = figure.get("export")
+        formats = export.get("formats") if isinstance(export, dict) else None
+        if isinstance(figure_id, str) and isinstance(formats, list) and "svg" in formats:
+            declared_svg.add(f"figures/{figure_id}.svg")
+
+    compiled: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    common = {"id", "source", "kind", "path"}
+    for index, raw in enumerate(requirements):
+        label = f"acceptance.requirements[{index}]"
+        if not isinstance(raw, dict):
+            raise VizError("REQUIREMENTS_INVALID", f"{label} must be an object")
+        requirement_id = raw.get("id")
+        if not isinstance(requirement_id, str) or not ID_RE.fullmatch(requirement_id):
+            raise VizError("REQUIREMENTS_INVALID", f"{label}.id must use the shared lowercase ASCII ID syntax")
+        if requirement_id in seen:
+            raise VizError("REQUIREMENTS_INVALID", f"Duplicate acceptance requirement id: {requirement_id}")
+        seen.add(requirement_id)
+        source = raw.get("source")
+        if not isinstance(source, dict) or set(source) != {"document", "quote"}:
+            raise VizError("REQUIREMENTS_INVALID", f"{label}.source must contain exactly document and quote")
+        for source_field in ("document", "quote"):
+            if not isinstance(source.get(source_field), str) or not source[source_field].strip():
+                raise VizError("REQUIREMENTS_INVALID", f"{label}.source.{source_field} must be a nonempty string")
+        kind = raw.get("kind")
+        if not isinstance(kind, str) or kind not in {"json_schema", "svg_text"}:
+            raise VizError("REQUIREMENTS_UNSUPPORTED", f"{label}.kind must be json_schema or svg_text")
+        try:
+            path = _safe_output_relative(raw.get("path"), f"{label}.path")
+        except VizError as exc:
+            raise VizError("REQUIREMENTS_INVALID", _safe_message(exc.message)) from exc
+        if path.casefold() == AUDIT_REPORT_PATH.casefold():
+            raise VizError("REQUIREMENTS_INVALID", "validation.json cannot be an acceptance target")
+
+        item = copy.deepcopy(raw)
+        item["path"] = path
+        if kind == "json_schema":
+            if set(raw) != common | {"pointer", "schema"}:
+                raise VizError("REQUIREMENTS_INVALID", f"{label} must contain exactly id/source/kind/path/pointer/schema")
+            pointer = raw.get("pointer")
+            if not isinstance(pointer, str) or (pointer and not pointer.startswith("/")):
+                raise VizError("REQUIREMENTS_INVALID", f"{label}.pointer must be an RFC 6901 JSON Pointer string")
+            for token in pointer.split("/")[1:]:
+                escape = 0
+                while escape < len(token):
+                    if token[escape] != "~":
+                        escape += 1
+                        continue
+                    if escape + 1 >= len(token) or token[escape + 1] not in {"0", "1"}:
+                        raise VizError("REQUIREMENTS_INVALID", f"{label}.pointer contains an invalid ~ escape")
+                    escape += 2
+            if not path.endswith(".json"):
+                raise VizError("REQUIREMENTS_INVALID", f"{label}.path must name a JSON document")
+            _inspect_schema(raw.get("schema"), f"$.acceptance.requirements[{index}].schema", "REQUIREMENTS_INVALID", "REQUIREMENTS_UNSUPPORTED")
+        else:
+            if set(raw) != common | {"contains"}:
+                raise VizError("REQUIREMENTS_INVALID", f"{label} must contain exactly id/source/kind/path/contains")
+            contains = raw.get("contains")
+            if (
+                not isinstance(contains, list)
+                or not contains
+                or any(not isinstance(value, str) or value == "" for value in contains)
+                or len(set(contains)) != len(contains)
+            ):
+                raise VizError("REQUIREMENTS_INVALID", f"{label}.contains must be a nonempty array of unique nonempty strings")
+            if not path.endswith(".svg") or path not in declared_svg:
+                raise VizError("REQUIREMENTS_INVALID", f"{label}.path must be a FigureSpec-declared SVG export")
+        compiled.append(item)
+    _assert_no_casefold_path_conflicts(
+        [item["path"] for item in compiled],
+        "REQUIREMENTS_INVALID",
+        "acceptance requirement paths",
+    )
+    return {"version": ACCEPTANCE_VERSION, "requirements": compiled}
+
+
+def _effective_required_files(contract: OutputContract, acceptance: dict[str, Any]) -> list[str]:
+    combined = list(contract.required_files) + [item["path"] for item in acceptance["requirements"]]
+    _assert_no_casefold_path_conflicts(
+        combined, "REQUIREMENTS_INVALID", "effective required/acceptance paths"
+    )
+    # Exact duplicates remain one obligation; only conflicting casefold aliases
+    # are invalid.  No stage temporarily lowercases a path for a disk lookup.
+    return list(dict.fromkeys(combined))
+
+
+def _pointer_tokens(pointer: str) -> list[str]:
+    if pointer == "":
+        return []
+    return [token.replace("~1", "/").replace("~0", "~") for token in pointer.split("/")[1:]]
+
+
+def _resolve_json_pointer(document: Any, pointer: str) -> Any:
+    current = document
+    for token in _pointer_tokens(pointer):
+        if isinstance(current, dict):
+            if token not in current:
+                raise KeyError(token)
+            current = current[token]
+        elif isinstance(current, list):
+            if not re.fullmatch(r"0|[1-9][0-9]*", token):
+                raise KeyError(token)
+            try:
+                index = int(token)
+            except ValueError as exc:
+                # Python limits conversion of extremely long decimal strings;
+                # an unresolvable array index is still a normal target miss.
+                raise KeyError(token) from exc
+            if index >= len(current):
+                raise KeyError(token)
+            current = current[index]
+        else:
+            raise KeyError(token)
+    return current
+
+
+def _json_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    return "unknown"
+
+
+def _actual_summary(value: Any) -> dict[str, Any]:
+    summary: dict[str, Any] = {"json_type": _json_type(value)}
+    if isinstance(value, (dict, list, str)):
+        summary["length"] = len(value)
+    return summary
+
+
+def _acceptance_base(requirement: dict[str, Any], status: str) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "id": requirement["id"],
+        "status": status,
+        "path": requirement["path"],
+    }
+    if requirement["kind"] == "json_schema":
+        result["pointer"] = requirement["pointer"]
+    return result
+
+
+def _acceptance_report(results: list[dict[str, Any]]) -> dict[str, Any]:
+    summary = {
+        status: sum(1 for item in results if item["status"] == status)
+        for status in ("checked", "failed", "not_checked")
+    }
+    status = "failed" if summary["failed"] else "not_checked" if summary["not_checked"] else "checked"
+    return {"version": ACCEPTANCE_VERSION, "status": status, "summary": summary, "results": results}
+
+
+def _acceptance_not_checked(acceptance: dict[str, Any], reason: str) -> dict[str, Any]:
+    results = []
+    for requirement in acceptance["requirements"]:
+        item = _acceptance_base(requirement, "not_checked")
+        item.update({"code": "NOT_CHECKED", "detail": reason})
+        results.append(item)
+    return _acceptance_report(results)
+
+
+def _bounded_errors(errors: list[str]) -> list[str]:
+    if len(errors) <= 30:
+        return errors
+    return errors[:30] + [f"additional errors omitted: {len(errors) - 30}"]
+
+
+def _svg_editable_text(path: Path) -> list[str]:
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError, UnicodeError, ValueError) as exc:
+        raise VizError("REQUIREMENT_TARGET_INVALID", f"SVG target cannot be parsed: {_safe_message(str(exc))}") from exc
+    def local_name(tag: Any) -> str:
+        return str(tag).rsplit("}", 1)[-1]
+
+    if local_name(root.tag) != "svg":
+        raise VizError("REQUIREMENT_TARGET_INVALID", "SVG target root is not svg")
+    return ["".join(node.itertext()) for node in root.iter() if local_name(node.tag) == "text"]
+
+
+def _evaluate_acceptance(
+    acceptance: dict[str, Any],
+    documents: dict[str, Any] | None = None,
+    output: Path | None = None,
+    deferred_paths: Iterable[str] = (),
+    final: bool = False,
+) -> dict[str, Any]:
+    """Evaluate assertions without any write API or access outside safe output."""
+    documents = documents or {}
+    deferred = set(deferred_paths)
+    results: list[dict[str, Any]] = []
+    for requirement in acceptance["requirements"]:
+        path = requirement["path"]
+        kind = requirement["kind"]
+        if not final and path in deferred:
+            item = _acceptance_base(requirement, "not_checked")
+            item.update({"code": "NOT_CHECKED", "detail": "The real target is not available at this stage."})
+            results.append(item)
+            continue
+
+        document: Any = None
+        svg_texts: list[str] | None = None
+        have_target = False
+        if final and kind == "json_schema" and path == "result.json" and path not in documents:
+            # A terminal assertion must never read the pre-commit disk result.
+            item = _acceptance_base(requirement, "failed")
+            item.update({
+                "code": "REQUIREMENT_TARGET_INVALID",
+                "errors": ["The verified success-candidate result.json was not supplied."],
+            })
+            results.append(item)
+            continue
+        if kind == "json_schema" and path in documents:
+            document = documents[path]
+            have_target = True
+        elif output is not None:
+            try:
+                target, _ = _output_file(output, path, f"acceptance target {requirement['id']}")
+                if kind == "json_schema":
+                    document = load_json(target, f"acceptance target {requirement['id']}")
+                else:
+                    svg_texts = _svg_editable_text(target)
+                have_target = True
+            except VizError as exc:
+                item = _acceptance_base(requirement, "failed")
+                code = "REQUIREMENT_TARGET_MISSING" if exc.code == "REQUIRED_FILE" else "REQUIREMENT_TARGET_INVALID"
+                item.update({"code": code, "errors": [_safe_message(exc.message)]})
+                results.append(item)
+                continue
+
+        if not have_target:
+            item = _acceptance_base(requirement, "failed" if final else "not_checked")
+            item.update({
+                "code": "REQUIREMENT_TARGET_MISSING" if final else "NOT_CHECKED",
+                "detail": "No trustworthy target document is available.",
+            })
+            results.append(item)
+            continue
+
+        if kind == "json_schema":
+            try:
+                actual = _resolve_json_pointer(document, requirement["pointer"])
+            except KeyError:
+                item = _acceptance_base(requirement, "failed")
+                item.update({"code": "REQUIREMENT_TARGET_MISSING", "errors": ["JSON Pointer target does not exist"]})
+                results.append(item)
+                continue
+            errors = validate_schema(actual, requirement["schema"])
+            item = _acceptance_base(requirement, "failed" if errors else "checked")
+            item["actual"] = _actual_summary(actual)
+            if errors:
+                item.update({"code": "REQUIREMENT_FAILED", "errors": _bounded_errors(errors)})
+            results.append(item)
+        else:
+            assert svg_texts is not None
+            nonempty = [text for text in svg_texts if text.strip()]
+            errors: list[str] = []
+            if not nonempty:
+                errors.append("SVG has no nonempty editable text nodes")
+            for expected in requirement["contains"]:
+                if not any(expected in text for text in svg_texts):
+                    errors.append(f"SVG text substring not found in any single text node: {expected!r}")
+            item = _acceptance_base(requirement, "failed" if errors else "checked")
+            item["actual"] = {"text_node_count": len(svg_texts)}
+            if errors:
+                item.update({"code": "REQUIREMENT_FAILED", "errors": _bounded_errors(errors)})
+            results.append(item)
+    return _acceptance_report(results)
+
+
+def _raise_acceptance_failure(report: dict[str, Any]) -> None:
+    failed = next((item for item in report["results"] if item["status"] == "failed"), None)
+    if failed is None:
+        return
+    detail = failed.get("errors", [failed.get("detail", "acceptance target was not checked")])[0]
+    raise VizError(
+        failed.get("code", "REQUIREMENT_FAILED"),
+        f"Acceptance requirement {failed['id']} failed: {_safe_message(detail)}",
+    )
+
+
+def _acceptance_virtual_documents(
+    spec: dict[str, Any], case_id: str, prepared: list[dict[str, Any]]
+) -> dict[str, Any]:
+    plot_data, statistics, ledger = _expected_public_figure_data(prepared, case_id)
+    return {
+        SPEC_COPY_PATH: spec,
+        "tables/plot-data.json": plot_data,
+        "tables/statistics.json": statistics,
+        "evidence/visual-ledger.json": ledger,
+        "evidence/accessibility.json": _expected_accessibility(prepared),
+    }
 
 
 def _schema_allows(schema: dict[str, Any] | None, value: Any) -> bool:
@@ -2609,8 +3591,14 @@ def _project_nested_value(value: Any, schema: dict[str, Any] | None) -> Any:
                 child_schema = schema["additionalProperties"]
             projected[key] = _project_nested_value(value[key], child_schema)
         return projected
-    if isinstance(value, list) and isinstance(schema.get("items"), dict):
-        return [_project_nested_value(item, schema["items"]) for item in value]
+    if isinstance(value, list):
+        prefix = schema.get("prefixItems", [])
+        items_schema = schema.get("items")
+        projected_items = []
+        for index, item in enumerate(value):
+            child_schema = prefix[index] if index < len(prefix) else items_schema
+            projected_items.append(_project_nested_value(item, child_schema))
+        return projected_items
     return copy.deepcopy(value)
 
 
@@ -2779,6 +3767,25 @@ def _manifest_paths(prepared: list[dict[str, Any]], tables: dict[str, Table]) ->
     paths.extend(_figure_and_caption_paths(prepared))
     paths.extend(_source_snapshot_paths(tables).values())
     return sorted(set(paths))
+
+
+def _validate_output_path_identities(
+    prepared: list[dict[str, Any]],
+    tables: dict[str, Table],
+    effective_required: Iterable[str],
+) -> None:
+    """Apply the same reserved-spelling policy to dynamic built-in artifacts."""
+    generated = set(BUILTIN_OUTPUT_PATHS)
+    generated.update(_figure_and_caption_paths(prepared))
+    generated.update(_source_snapshot_paths(tables).values())
+    _assert_no_casefold_path_conflicts(
+        sorted(generated), "REPRODUCTION_PATH_CONFLICT", "built-in output artifacts"
+    )
+    _assert_no_casefold_path_conflicts(
+        sorted(generated) + list(effective_required),
+        "REQUIREMENTS_INVALID",
+        "built-in and effective required/acceptance paths",
+    )
 
 
 def _deliverable_schema(schema: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -3043,7 +4050,7 @@ def _expected_accessibility(prepared: list[dict[str, Any]]) -> dict[str, Any]:
             "white background",
             "minimum intended font size",
             "declared placement width, placement scale and effective minimum font size; explicit placements below 7 pt are blocking",
-            "per-cell heatmap black/white contrast selection from actual coolwarm sRGB backgrounds",
+            "per-cell heatmap black/white contrast selection from actual cividis sRGB backgrounds",
             "redundant marker/line-style group encodings where grouped",
             "editable SVG text when requested",
             "missing Matplotlib glyph warnings are blocking",
@@ -3085,10 +4092,14 @@ def _plan(case_path: Path, spec_path: Path) -> None:
     """Preflight preparation and delivery responsibilities without exporting."""
     case, spec, case_id = _case_and_spec(case_path, spec_path)
     contract = output_contract(case_path, case)
+    _assert_reproduction_publication_inputs(spec, contract)
     schema = contract.schema
+    acceptance = _compile_acceptance(spec)
+    effective_required = _effective_required_files(contract, acceptance)
     tables = load_sources(case_path, spec)
     _source_snapshot_paths(tables)
     prepared = prepare_all(spec, tables)
+    _validate_output_path_identities(prepared, tables, effective_required)
 
     figure_summaries = []
     for item in prepared:
@@ -3110,13 +4121,22 @@ def _plan(case_path: Path, spec_path: Path) -> None:
     )
     audit_generated = [AUDIT_REPORT_PATH]
     agent_required = sorted(
-        set(contract.required_files) - set(render_generated) - set(audit_generated)
+        set(effective_required) - set(render_generated) - set(audit_generated)
     )
     predicted_deliverables = _deliverable_paths(
-        prepared, tables, contract.required_files, schema
+        prepared, tables, effective_required, schema
     )
     required_not_enumerated = sorted(
-        set(contract.required_files) - set(predicted_deliverables)
+        set(effective_required) - set(predicted_deliverables)
+    )
+    virtual_documents = _acceptance_virtual_documents(spec, case_id, prepared)
+    deferred_acceptance = sorted(
+        {item["path"] for item in acceptance["requirements"]} - set(virtual_documents)
+    )
+    acceptance_report = _evaluate_acceptance(
+        acceptance,
+        documents=virtual_documents,
+        deferred_paths=deferred_acceptance,
     )
 
     # This probe reuses the real projection/status logic only for top-level key
@@ -3170,10 +4190,19 @@ def _plan(case_path: Path, spec_path: Path) -> None:
     completion_blockers.extend(
         f"invalid explicit result value: {error}" for error in result_value_errors
     )
+    for requirement_result in acceptance_report["results"]:
+        if requirement_result["status"] == "failed":
+            completion_blockers.append(
+                f"requirement {requirement_result['id']} failed: {requirement_result.get('code', 'REQUIREMENT_FAILED')}"
+            )
+        elif requirement_result["status"] == "not_checked":
+            completion_blockers.append(
+                f"requirement {requirement_result['id']} deferred: {requirement_result['path']}"
+            )
     plan = {
         "schema_version": "scientific-viz-plan/v1",
         "case_id": case_id,
-        "render_ready": True,
+        "render_ready": acceptance_report["status"] != "failed",
         "completion_blockers": sorted(completion_blockers),
         "figures": figure_summaries,
         "render_generated": render_generated,
@@ -3183,15 +4212,20 @@ def _plan(case_path: Path, spec_path: Path) -> None:
         "required_not_enumerated": required_not_enumerated,
         "missing_result_values": missing_result_values,
         "result_value_errors": result_value_errors,
+        "acceptance": acceptance_report,
         "deferred": [
             "real figure exports and all generated-file hashes",
             "full generated-result JSON Schema audit",
             "font, export-format, and byte-for-byte reproduction checks",
             "visual quality, scientific validity, and causal interpretation review",
+        ] + [
+            f"acceptance requirement {item['id']}: {item['path']}"
+            for item in acceptance_report["results"] if item["status"] == "not_checked"
         ],
     }
     _assert_no_machine_paths(plan)
     sys.stdout.buffer.write(json_bytes(plan))
+    _raise_acceptance_failure(acceptance_report)
 
 
 def _render(case_path: Path, spec_path: Path, output: Path) -> None:
@@ -3200,7 +4234,10 @@ def _render(case_path: Path, spec_path: Path, output: Path) -> None:
     # Parse and recursively inspect the contract during render too: unsupported
     # constraints must never be silently deferred or ignored.
     contract = output_contract(case_path, case)
+    _assert_reproduction_publication_inputs(spec, contract)
     schema = contract.schema
+    acceptance = _compile_acceptance(spec)
+    effective_required = _effective_required_files(contract, acceptance)
     case_hash = sha256_file(case_path)
     spec_hash = sha256_file(spec_path)
     tables = load_sources(case_path, spec)
@@ -3208,6 +4245,18 @@ def _render(case_path: Path, spec_path: Path, output: Path) -> None:
     # sources declared in FigureSpec but not referenced by a figure.
     _source_snapshot_paths(tables)
     prepared = prepare_all(spec, tables)
+    _validate_output_path_identities(prepared, tables, effective_required)
+    virtual_documents = _acceptance_virtual_documents(spec, case_id, prepared)
+    preflight_report = _evaluate_acceptance(
+        acceptance,
+        documents=virtual_documents,
+        deferred_paths=sorted(
+            {item["path"] for item in acceptance["requirements"]} - set(virtual_documents)
+        ),
+    )
+    _raise_acceptance_failure(preflight_report)
+    render_generated = set(_manifest_paths(prepared, tables)) | {"evidence/manifest.json", "result.json"}
+    agent_required = sorted(set(effective_required) - render_generated - {AUDIT_REPORT_PATH})
     parent = output.resolve().parent
     parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".scientific-viz-render-", dir=str(parent)))
@@ -3286,7 +4335,7 @@ def _render(case_path: Path, spec_path: Path, output: Path) -> None:
             "case_id": case_id,
             "status": "partial",
             "figures": result_figures,
-            "deliverables": _deliverable_paths(prepared, tables, contract.required_files, schema),
+            "deliverables": _deliverable_paths(prepared, tables, effective_required, schema),
             "sources": [{key: value for key, value in source.items() if key not in {"profile", "query", "source_url"}} for source in sources_public],
             "analysis": {
                 "figure_count": len(prepared),
@@ -3322,6 +4371,14 @@ def _render(case_path: Path, spec_path: Path, output: Path) -> None:
             raise VizError("REPRODUCTION_COPY", "code/reproduce.py is not byte-exact with the running renderer")
         if not _same_bytes(staging / SPEC_COPY_PATH, spec_path):
             raise VizError("INPUT_CHANGED", "The figure specification copy differs from the current input specification")
+        # Re-read every available asserted artifact from staging.  Final result
+        # semantics and Agent-supplied files remain honestly deferred to audit.
+        staging_report = _evaluate_acceptance(
+            acceptance,
+            output=staging,
+            deferred_paths=set(agent_required) | {"result.json"},
+        )
+        _raise_acceptance_failure(staging_report)
         _ensure_output_available(output)
         if output.exists():
             output.rmdir()  # only an already checked empty directory
@@ -3344,6 +4401,7 @@ AUDIT_CHECK_IDS = [
     "required_files",
     "figure_file_integrity",
     "output_contract",
+    "task_requirements",
 ]
 
 
@@ -3351,7 +4409,12 @@ def _checked(check_id: str, detail: str) -> dict[str, str]:
     return {"id": check_id, "status": "checked", "detail": detail}
 
 
-def _report(case_id: str, checks: list[dict[str, str]], failure: VizError | None) -> dict[str, Any]:
+def _report(
+    case_id: str,
+    checks: list[dict[str, str]],
+    failure: VizError | None,
+    acceptance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     completed = {item["id"] for item in checks}
     all_checks = list(checks)
     if failure is not None:
@@ -3373,6 +4436,8 @@ def _report(case_id: str, checks: list[dict[str, str]], failure: VizError | None
         "summary": counts,
         "deterministic": True,
     }
+    if acceptance is not None:
+        report["acceptance"] = acceptance
     if failure:
         report["error"] = {"code": failure.code, "message": _safe_message(failure.message)}
     return report
@@ -3803,9 +4868,100 @@ def _audit_manifest(
             raise VizError("MANIFEST_HASH", f"Evidence manifest hash mismatch for {normalized}")
 
 
+def _terminal_snapshot(path: Path) -> bytes | None:
+    try:
+        if not path.exists() and not path.is_symlink():
+            return None
+        return path.read_bytes()
+    except OSError as exc:
+        raise VizError(
+            "TERMINAL_INTEGRITY",
+            "Cannot snapshot the existing terminal state: " + _safe_message(str(exc)),
+        ) from exc
+
+
+def _restore_terminal_file(path: Path, previous: bytes | None) -> None:
+    """Best-effort primitive used by the two-file transaction, with verification."""
+    if previous is None:
+        if path.exists() or path.is_symlink():
+            path.unlink()
+        if path.exists() or path.is_symlink():
+            raise OSError("terminal path still exists after absent-state restoration")
+        return
+    try:
+        if path.is_file() and path.read_bytes() == previous:
+            return
+    except OSError:
+        # The atomic restore below may still succeed even if verification read
+        # failed; any remaining error is reported to the transaction caller.
+        pass
+    atomic_write_bytes(path, previous)
+    if not path.is_file() or path.read_bytes() != previous:
+        raise OSError("terminal bytes differ after restoration")
+
+
+def _commit_terminal_state(
+    output: Path,
+    result_payload: bytes | None,
+    validation_payload: bytes,
+    nonsuccess_payload: bytes | None,
+) -> None:
+    """Commit result/validation as a small rollback-protected transaction.
+
+    atomic_write_bytes protects each individual file.  This outer transaction
+    restores both old byte/existence states if either write or an injected
+    interruption fails.  A rollback failure is never reported as success.
+    """
+    result_path = output / "result.json"
+    validation_path = output / AUDIT_REPORT_PATH
+    previous = {
+        "result": (result_path, _terminal_snapshot(result_path)),
+        "validation": (validation_path, _terminal_snapshot(validation_path)),
+    }
+    writes = []
+    if result_payload is not None:
+        writes.append((result_path, result_payload))
+    writes.append((validation_path, validation_payload))
+    try:
+        for path, payload in writes:
+            atomic_write_bytes(path, payload)
+    except BaseException as exc:
+        rollback_failures: list[str] = []
+        for label, (path, old_payload) in previous.items():
+            try:
+                _restore_terminal_file(path, old_payload)
+            except BaseException:
+                # Continue restoring the other file, and never include raw
+                # exception text that could disclose a machine-private path.
+                rollback_failures.append(label)
+        if rollback_failures:
+            if nonsuccess_payload is not None:
+                try:
+                    atomic_write_bytes(result_path, nonsuccess_payload)
+                except BaseException:
+                    pass
+            raise VizError(
+                "TERMINAL_INTEGRITY",
+                "Terminal state rollback failed for "
+                + " and ".join(rollback_failures)
+                + "; best-effort non-success result recovery was attempted",
+            ) from exc
+        if isinstance(exc, Exception):
+            raise VizError(
+                "TERMINAL_WRITE",
+                "Could not commit result.json/validation.json; both previous terminal states were restored",
+            ) from exc
+        # KeyboardInterrupt/SystemExit are re-raised only after both states are
+        # restored.  The caller can retry without amplifying a partial commit.
+        raise
+
+
 def _audit(case_path: Path, spec_path: Path, output: Path) -> bool:
     case_id = "unknown"
     result: dict[str, Any] | None = None
+    schema: dict[str, Any] | None = None
+    acceptance: dict[str, Any] | None = None
+    acceptance_report: dict[str, Any] | None = None
     checks: list[dict[str, str]] = []
     failure: VizError | None = None
     candidate: dict[str, Any] | None = None
@@ -3816,6 +4972,11 @@ def _audit(case_path: Path, spec_path: Path, output: Path) -> bool:
         if not output.is_dir():
             raise VizError("OUTPUT_NOT_FOUND", "Audit output directory does not exist or is not a directory")
         result = _require_mapping(_load_output_json(output, "result.json", "result.json"), "result.json")
+        # Keep this inside the main try so an unsafe raw copy downgrades result
+        # and produces a truthful failure report without echoing the secret.
+        _assert_reproduction_publication_inputs(spec, contract)
+        acceptance = _compile_acceptance(spec)
+        effective_required = _effective_required_files(contract, acceptance)
         provenance = _require_mapping(_load_output_json(output, "evidence/provenance.json", "provenance.json"), "provenance")
         if provenance.get("case_id") != case_id or result.get("case_id") != case_id:
             raise VizError("CASE_ID", "Case ID differs across case, specification, provenance and result")
@@ -3853,6 +5014,7 @@ def _audit(case_path: Path, spec_path: Path, output: Path) -> bool:
         checks.append(_checked("source_hashes", f"Reloaded {len(tables)} actual source(s); SHA256 and row/column profiles match."))
 
         prepared = prepare_all(spec, tables)
+        _validate_output_path_identities(prepared, tables, effective_required)
         _audit_reproduction(case_path, spec_path, output, case_id, tables, prepared)
         expected_plot, expected_stats, expected_ledger = _expected_public_figure_data(prepared, case_id)
         actual_plot = _load_output_json(output, "tables/plot-data.json", "plot-data.json")
@@ -3888,15 +5050,15 @@ def _audit(case_path: Path, spec_path: Path, output: Path) -> bool:
                 raise VizError("RECOMPUTATION_MISMATCH", f"Caption for {item['figure_id']} differs from verified structured values")
         checks.append(_checked("independent_recomputation", f"Recomputed {len(prepared)} figure(s) from source rows; plot data, statistics, every ledger element and captions match; scientific_viz.py and the unified reproduce.py entrypoint are byte-identical to the running renderer, the specification copy and every source snapshot match their current originals byte-for-byte, and reproduction.json matches the recorded inputs/runtime."))
 
-        _audit_result_references(output, result, tables, prepared, contract.required_files, schema)
+        _audit_result_references(output, result, tables, prepared, effective_required, schema)
         checks.append(_checked("result_references", "Public result mappings present in the contract are unique, complete and path/hash checked; deliverables match the shared schema-bounded deterministic priority selection without partial figure/caption bundles, with only the audit's own required validation.json allowed to be pending; omitted optional evidence and every required file remain independently audited."))
 
         preexisting_required = [
-            relative for relative in contract.required_files if relative != AUDIT_REPORT_PATH
+            relative for relative in effective_required if relative != AUDIT_REPORT_PATH
         ]
         for relative in preexisting_required:
             _output_file(output, relative, "required_files entry")
-        if AUDIT_REPORT_PATH in contract.required_files:
+        if AUDIT_REPORT_PATH in effective_required:
             required_detail = (
                 f"All {len(preexisting_required)} other contract-required file(s) pre-exist within output; "
                 "validation.json is produced by this audit and is satisfied by the final success/failure report, including on the first audit."
@@ -3955,6 +5117,25 @@ def _audit(case_path: Path, spec_path: Path, output: Path) -> bool:
             if schema_errors:
                 raise VizError("CONTRACT_FAIL", "result.json violates output_contract: " + " | ".join(schema_errors[:30]))
         checks.append(_checked("output_contract", "Recursive supported JSON Schema constraints and status transition validated; unknown Agent-supplied fields were preserved."))
+        verified_documents = {
+            SPEC_COPY_PATH: _load_output_json(output, SPEC_COPY_PATH, "verified figure specification copy"),
+            "tables/plot-data.json": actual_plot,
+            "tables/statistics.json": actual_stats,
+            "evidence/visual-ledger.json": actual_ledger,
+            "evidence/accessibility.json": actual_accessibility,
+            "result.json": candidate,
+        }
+        acceptance_report = _evaluate_acceptance(
+            acceptance,
+            documents=verified_documents,
+            output=output,
+            final=True,
+        )
+        _raise_acceptance_failure(acceptance_report)
+        checks.append(_checked(
+            "task_requirements",
+            f"All {acceptance_report['summary']['checked']} mandatory acceptance requirement(s) passed on verified actual documents, the success-candidate result and real SVG exports; no requirement remains deferred.",
+        ))
     except VizError as exc:
         failure = exc
         if checks:
@@ -3965,7 +5146,13 @@ def _audit(case_path: Path, spec_path: Path, output: Path) -> bool:
         failure = VizError("AUDIT_INTERNAL", _safe_message(str(exc)))
         checks.append({"id": AUDIT_CHECK_IDS[min(len(checks), len(AUDIT_CHECK_IDS) - 1)], "status": "failed", "detail": failure.message})
 
-    report = _report(case_id, checks, failure)
+    if acceptance is not None and acceptance_report is None:
+        acceptance_report = _acceptance_not_checked(
+            acceptance,
+            "Not evaluated because an earlier blocking audit check failed.",
+        )
+    report = _report(case_id, checks, failure, acceptance_report)
+    _assert_no_machine_paths(report)
     report_payload = json_bytes(report)
     validation_path = output / AUDIT_REPORT_PATH
     conflict = False
@@ -3984,9 +5171,16 @@ def _audit(case_path: Path, spec_path: Path, output: Path) -> bool:
         if failure is not None and candidate is not None and candidate != result:
             atomic_write_bytes(output / "result.json", json_bytes(candidate))
         raise VizError("AUDIT_REPORT_EXISTS", "A different validation.json already exists; refusing to overwrite it")
-    if candidate is not None and candidate != result:
-        atomic_write_bytes(output / "result.json", json_bytes(candidate))
-    atomic_write_bytes(validation_path, report_payload)
+    nonsuccess_payload = None
+    if result is not None:
+        nonsuccess = candidate if failure is not None else _transition_status(result, schema, "failure")
+        nonsuccess_payload = json_bytes(nonsuccess) if nonsuccess is not None else None
+    result_payload = (
+        json_bytes(candidate)
+        if candidate is not None and candidate != result
+        else None
+    )
+    _commit_terminal_state(output, result_payload, report_payload, nonsuccess_payload)
     if failure is not None:
         raise failure
     return True
